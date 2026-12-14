@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import re
+import socket
 import ssl
 import sys
 import tempfile
@@ -107,8 +108,30 @@ def retry_wait(retry_after, attempt):
     return min(5 * (2 ** attempt), MAX_BACKOFF)
 
 
-def _abort_connection(conn, aborted):
+def _extract_resp_sock(resp):
+    return getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+
+
+def _abort_transfer(conn, state, aborted):
     aborted.set()
+    seen = set()
+    for sock in (state["sock"], getattr(conn, "sock", None), _extract_resp_sock(state["resp"])):
+        if sock is None or id(sock) in seen:
+            continue
+        seen.add(id(sock))
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            sock.close()
+        except OSError:
+            pass
+    if state["resp"] is not None:
+        try:
+            state["resp"].close()
+        except OSError:
+            pass
     try:
         conn.close()
     except OSError:
@@ -135,18 +158,23 @@ def fetch_bytes(url, max_bytes, tries=4, total_deadline=TOTAL_DEADLINE):
                 context=SSL_CTX,
             )
             aborted = threading.Event()
-            timer = threading.Timer(remaining, _abort_connection, args=(conn, aborted))
+            state = {"sock": None, "resp": None}
+            timer = threading.Timer(remaining, _abort_transfer, args=(conn, state, aborted))
             timer.daemon = True
             timer.start()
             try:
                 conn.request("GET", path, headers=UA)
+                state["sock"] = getattr(conn, "sock", None)
                 resp = conn.getresponse()
+                state["resp"] = resp
+                if state["sock"] is None:
+                    state["sock"] = _extract_resp_sock(resp)
                 if resp.status in REDIRECT_STATUSES:
                     loc = resp.getheader("Location")
                     if hop == MAX_REDIRECTS:
                         raise ValueError(f"too many redirects for {url}")
                     current_url = resolve_redirect(current_url, loc)
-                    continue  # finally closes conn immediately without draining redirect body
+                    continue  # finally closes resp & conn immediately without draining redirect body
                 if resp.status in RETRY_STATUSES:
                     retry_after = resp.getheader("Retry-After")
                     last_err = urllib.error.HTTPError(
@@ -162,8 +190,12 @@ def fetch_bytes(url, max_bytes, tries=4, total_deadline=TOTAL_DEADLINE):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or aborted.is_set():
                         raise TimeoutError(f"total download deadline exceeded for {url}")
-                    if conn.sock is not None:
-                        conn.sock.settimeout(min(REQUEST_TIMEOUT, remaining))
+                    live_sock = state["sock"] or getattr(conn, "sock", None) or _extract_resp_sock(resp)
+                    if live_sock is not None:
+                        try:
+                            live_sock.settimeout(min(REQUEST_TIMEOUT, remaining))
+                        except OSError:
+                            pass
                     chunk = resp.read(65536)
                     if not chunk:
                         break
@@ -174,6 +206,8 @@ def fetch_bytes(url, max_bytes, tries=4, total_deadline=TOTAL_DEADLINE):
                 if aborted.is_set():
                     raise TimeoutError(f"total download deadline exceeded for {url}")
                 return b"".join(chunks)
+            except urllib.error.HTTPError:
+                raise  # permanent HTTP errors (e.g. 400, 403, 404) are never retried
             except (http.client.HTTPException, TimeoutError, OSError) as e:
                 if aborted.is_set() or time.monotonic() >= deadline:
                     raise TimeoutError(f"total download deadline exceeded for {url}") from e
@@ -181,6 +215,11 @@ def fetch_bytes(url, max_bytes, tries=4, total_deadline=TOTAL_DEADLINE):
                 break
             finally:
                 timer.cancel()
+                if state["resp"] is not None:
+                    try:
+                        state["resp"].close()
+                    except OSError:
+                        pass
                 try:
                     conn.close()
                 except OSError:

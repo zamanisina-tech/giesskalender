@@ -110,11 +110,13 @@ automatisch auf reine Text-Embeddings zurück.
 
 Härtung nach Codex-Audit:
 - **Build-Skripte:** `tools/fetch_references.py` nutzt manuelle per-Hop-HTTPS-Verbindungen auf Port 443
-  mit Host-Allowlist (inkl. Redirect-Prüfung ohne Draining von Redirect-Bodies), eine abbrechbare
-  gemeinsame Gesamt-Deadline über Verbindung, Redirects, Reads und Retries, Pillow-Größenprüfung vor dem
-  Dekodieren (`Image.MAX_IMAGE_PIXELS` + `im.size`), vollständige Decode-Prüfung lokal gecachter Bilder,
-  positive Integer-Foto-IDs mit Pfad-Containment-Prüfung, `.tmp`-Staging und Non-Zero-Exit bei Taxon- oder
-  Foto-Downloadfehlern. `tools/build_catalog.py` begrenzt Wikidata-Antworten auf 10 MB, entfernt
+  mit Host-Allowlist (inkl. Redirect-Prüfung ohne Draining von Redirect-Bodies), eine gemeinsame
+  Gesamt-Deadline mit aktivem Socket-`shutdown`/`close` für Connect, TLS-Handshake, Header- und
+  Response-Body-Reads über Hops und Retries (die OS-DNS-Auflösung unterliegt im synchronen Python-Skript
+  den System-Resolver-Grenzen), sofortigen Abbruch ohne Retry bei permanenten HTTP-Fehlern (z. B. 400/403/404),
+  Pillow-Größenprüfung vor dem Dekodieren (`Image.MAX_IMAGE_PIXELS` + `im.size`), vollständige Decode-Prüfung
+  lokal gecachter Bilder, positive Integer-Foto-IDs mit Pfad-Containment-Prüfung, `.tmp`-Staging und
+  Non-Zero-Exit bei Taxon- oder Foto-Downloadfehlern. `tools/build_catalog.py` begrenzt Wikidata-Antworten auf 10 MB, entfernt
   Unicode-Steuer-/Formatzeichen (`Cc`/`Cf`) und prüft alle generierten Felder (inkl. `list`-Typ für
   `aliases`) mit regulären Exceptions. `tools/build_prototypes.py` nutzt SHA-256-Inhalts-Fingerprints
   (Fotos + ONNX-Modell + Resample) ohne Legacy-Vertrauen, prüft Vektor-Dimensionen, Endlichkeit und Normen
