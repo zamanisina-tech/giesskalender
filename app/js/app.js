@@ -43,8 +43,8 @@ function releaseUrls() {
 
 let toastTimer;
 function toast(msg, action) {
-  const kids = [h('span', {}, msg)];
-  if (action) kids.push(h('button', { class: 'link', onclick: () => { action.fn(); $toast.hidden = true; } }, action.label));
+  const kids = [h('span', { class: 'toast-msg' }, msg)];
+  if (action) kids.push(h('button', { type: 'button', class: 'link toast-action', onclick: () => { action.fn(); $toast.hidden = true; } }, action.label));
   $toast.replaceChildren(...kids);
   $toast.hidden = false;
   clearTimeout(toastTimer);
@@ -77,26 +77,36 @@ async function renderList() {
   const due = rows.filter((r) => r.s.days <= 0);
   updateBadge(due.length);
 
+  const summaryClass = plants.length === 0 ? 'summary empty' : due.length === 0 ? 'summary ok' : 'summary due';
+
   $main.replaceChildren(
     h('header', { class: 'top' },
       h('h1', {}, 'Meine Pflanzen'),
-      h('button', { class: 'icon', 'aria-label': 'Einstellungen', 'data-testid': 'open-settings', onclick: () => go({ name: 'settings' }) }, '⚙︎')),
-    h('p', { class: 'summary', 'data-testid': 'summary' },
+      h('button', { type: 'button', class: 'icon', 'aria-label': 'Einstellungen', 'data-testid': 'open-settings', onclick: () => go({ name: 'settings' }) }, '⚙︎')),
+    h('p', { class: summaryClass, 'data-testid': 'summary' },
       plants.length === 0 ? 'Noch keine Pflanzen – füge deine erste hinzu.'
         : due.length === 0 ? 'Alles gegossen 🌿' : `Heute zu gießen: ${due.length}`),
     await calendarBanner(h),
+    ...(plants.length === 0
+      ? [h('section', { class: 'empty-state' },
+        h('div', { class: 'empty-icon', 'aria-hidden': 'true' }, '🪴'),
+        h('h2', {}, 'Dein Gießkalender ist noch leer'),
+        h('p', {}, 'Mach ein Foto deiner Pflanze – sie wird direkt auf deinem iPhone erkannt und erinnert dich rechtzeitig ans Gießen.'),
+        h('button', { type: 'button', class: 'btn primary', onclick: () => go({ name: 'add' }) }, 'Erste Pflanze hinzufügen'))]
+      : []),
     h('ul', { class: 'cards', 'data-testid': 'plant-list' }, rows.map(({ p, s }) => {
       const sp = speciesById.get(p.speciesId);
       return h('li', { class: `card ${s.level}`, 'data-testid': 'plant-card', 'data-uid': p.uid },
-        h('button', { class: 'card-main', onclick: () => go({ name: 'detail', uid: p.uid }) },
-          p.photo ? h('img', { src: blobUrl(p.photo), alt: '' }) : h('div', { class: 'ph' }, '🪴'),
+        h('button', { type: 'button', class: 'card-main', onclick: () => go({ name: 'detail', uid: p.uid }) },
+          p.photo ? h('img', { src: blobUrl(p.photo), alt: '' }) : h('div', { class: 'ph', 'aria-hidden': 'true' }, '🪴'),
           h('div', { class: 'meta' },
             h('strong', { 'data-testid': 'plant-name' }, p.name),
-            h('small', {}, sp ? (sp.de === p.name ? sp.latin : `${sp.de} · ${sp.latin}`) : 'Unbekannte Art'),
+            h('small', { class: 'species' }, sp ? (sp.de === p.name ? sp.latin : `${sp.de} · ${sp.latin}`) : 'Unbekannte Art'),
             h('span', { class: 'status', 'data-testid': 'plant-status' }, s.label))),
-        h('button', { class: 'water', 'data-testid': 'water', 'aria-label': `${p.name} gegossen`, onclick: () => water(p.uid) }, '💧'));
+        h('div', { class: 'water-wrap' },
+          h('button', { type: 'button', class: 'water', 'data-testid': 'water', 'aria-label': `${p.name} gegossen`, onclick: () => water(p.uid) }, '💧')));
     })),
-    h('button', { class: 'fab', 'data-testid': 'add-plant', onclick: () => go({ name: 'add' }) }, '+ Pflanze'),
+    h('button', { type: 'button', class: 'fab', 'data-testid': 'add-plant', onclick: () => go({ name: 'add' }) }, '+ Pflanze'),
   );
 }
 
@@ -159,8 +169,13 @@ export function stripJpegMetadata(b) {
 
 async function renderAdd() {
   const state = { photo: null, embedding: null, speciesId: null, suggestions: [] };
-  const $preview = h('div', { class: 'preview' }, h('div', { class: 'ph big' }, '📷'));
-  const $status = h('p', { class: 'hint', 'data-testid': 'recognition-status', 'aria-live': 'polite' });
+  const $preview = h('div', { class: 'preview' },
+    h('label', { for: 'photo', class: 'ph big photo-drop' },
+      h('span', { class: 'photo-drop-icon', 'aria-hidden': 'true' }, '📷'),
+      h('span', { class: 'photo-drop-title' }, 'Pflanze fotografieren'),
+      h('span', { class: 'photo-drop-sub' }, 'Erkennung direkt auf deinem iPhone')));
+  const $photoBtn = h('label', { for: 'photo', class: 'btn photo-btn' }, '📷 Foto aufnehmen oder auswählen');
+  const $status = h('p', { class: 'hint recognition-status', 'data-testid': 'recognition-status', 'aria-live': 'polite' });
   const $suggest = h('div', { class: 'suggest', 'data-testid': 'suggestions' });
   const $select = h('select', { 'data-testid': 'species-select', onchange: () => pick($select.value || null) },
     h('option', { value: '' }, 'Art manuell wählen …'),
@@ -193,8 +208,10 @@ async function renderAdd() {
     if (!file) return;
     try {
       state.photo = await normalizePhoto(file);
-    } catch (e) { $status.textContent = e.message; return; }
+    } catch (e) { $status.classList.remove('loading'); $status.textContent = e.message; return; }
     $preview.replaceChildren(h('img', { src: blobUrl(state.photo), alt: 'Foto der Pflanze' }));
+    $photoBtn.textContent = '📷 Anderes Foto wählen';
+    $status.classList.add('loading');
     $status.textContent = 'Pflanze wird erkannt … (beim ersten Mal wird das Erkennungsmodell geladen, ca. 110 MB)';
     $suggest.replaceChildren();
     try {
@@ -203,17 +220,20 @@ async function renderAdd() {
       state.embedding = await embedImage(state.photo);
       const ranked = await classify(state.photo, refs, state.embedding);
       state.suggestions = ranked.slice(0, 3);
+      $status.classList.remove('loading');
       $status.textContent = state.suggestions[0].score < 0.25
         ? 'Nicht ganz sicher – bitte die passende Art antippen oder manuell wählen:'
         : 'Erkannt! Stimmt das? Sonst eine andere Art antippen:';
       $suggest.replaceChildren(...state.suggestions.map((r) => {
         const sp = speciesById.get(r.id);
         return h('button', { type: 'button', class: 'chip', 'data-id': r.id, 'data-testid': 'suggestion', onclick: () => pick(r.id) },
-          `${sp.de} · ${Math.round(r.score * 100)} %`);
+          h('span', { class: 'chip-name' }, sp.de),
+          h('span', { class: 'chip-score' }, `${Math.round(r.score * 100)} %`));
       }));
       pick(state.suggestions[0].id);
     } catch (e) {
       console.error(e);
+      $status.classList.remove('loading');
       $status.textContent = 'Automatische Erkennung nicht möglich – bitte die Art manuell wählen.';
     }
   });
@@ -244,15 +264,18 @@ async function renderAdd() {
 
   $main.replaceChildren(
     h('header', { class: 'top' },
-      h('button', { class: 'icon', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
+      h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
       h('h1', {}, 'Neue Pflanze')),
     h('form', { class: 'form', onsubmit: save, 'data-testid': 'add-form' },
       $preview,
-      h('label', { for: 'photo', class: 'btn' }, '📷 Foto aufnehmen oder auswählen'),
-      $file, $status, $suggest, $select, $care,
-      h('label', {}, 'Name', $name),
-      h('label', {}, 'Gießen alle … Tage', $interval),
-      h('label', {}, 'Zuletzt gegossen', $last),
+      $photoBtn,
+      $file, $status, $suggest,
+      h('div', { class: 'select-wrap' }, $select),
+      $care,
+      h('section', { class: 'panel form-panel' },
+        h('label', {}, 'Name', $name),
+        h('label', {}, 'Gießen alle … Tage', $interval),
+        h('label', {}, 'Zuletzt gegossen', $last)),
       h('button', { type: 'submit', class: 'btn primary', 'data-testid': 'save' }, 'Speichern')),
   );
 }
@@ -291,19 +314,21 @@ async function renderDetail(uid) {
   };
   $main.replaceChildren(
     h('header', { class: 'top' },
-      h('button', { class: 'icon', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
+      h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
       h('h1', {}, p.name)),
-    p.photo ? h('img', { class: 'hero', src: blobUrl(p.photo), alt: '' }) : null,
+    ...(p.photo ? [h('img', { class: 'hero', src: blobUrl(p.photo), alt: '' })] : []),
     h('p', { class: `status-line ${s.level}`, 'data-testid': 'detail-status' }, `${s.label} · nächster Termin ${nextDue(p, sp).toLocaleDateString('de-DE')}`),
-    sp ? h('p', { class: 'care' }, h('strong', {}, `${sp.de} (${sp.latin})`), h('br'), `Licht: ${sp.light}. ${sp.tip}`) : null,
+    ...(sp ? [h('p', { class: 'care' }, h('strong', {}, `${sp.de} (${sp.latin})`), h('br'), `Licht: ${sp.light}. ${sp.tip}`)] : []),
     h('form', { class: 'form', onsubmit: save },
-      h('label', {}, 'Name', $name),
-      h('label', {}, 'Gießen alle … Tage', $interval),
-      h('label', {}, 'Zuletzt gegossen', $last),
+      h('section', { class: 'panel form-panel' },
+        h('label', {}, 'Name', $name),
+        h('label', {}, 'Gießen alle … Tage', $interval),
+        h('label', {}, 'Zuletzt gegossen', $last)),
       h('button', { type: 'submit', class: 'btn primary', 'data-testid': 'detail-save' }, 'Speichern')),
-    h('h2', {}, 'Verlauf'),
-    h('ul', { class: 'history' }, [...p.history].reverse().slice(0, 15).map((d) => h('li', {}, fmtDate(d)))),
-    h('button', { class: 'btn danger', 'data-testid': 'delete', onclick: del }, 'Pflanze löschen'),
+    h('section', { class: 'panel history-panel' },
+      h('h2', {}, 'Verlauf'),
+      h('ul', { class: 'history' }, [...p.history].reverse().slice(0, 15).map((d) => h('li', {}, fmtDate(d))))),
+    h('button', { type: 'button', class: 'btn danger', 'data-testid': 'delete', onclick: del }, 'Pflanze löschen'),
   );
 }
 
@@ -326,26 +351,28 @@ async function renderSettings() {
   });
   $main.replaceChildren(
     h('header', { class: 'top' },
-      h('button', { class: 'icon', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
+      h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
       h('h1', {}, 'Erinnerungen')),
     h('section', { class: 'panel' },
       h('h2', {}, '⏰ Alarm im iPhone-Kalender (empfohlen)'),
       h('p', {}, 'Legt für jede Pflanze einen Termin mit Alarm an („💧 Ufopflanze gießen“). Funktioniert auch, wenn die App geschlossen ist. Nach dem Hinzufügen oder Ändern von Pflanzen erneut exportieren – bestehende Termine werden dabei aktualisiert.'),
-      h('label', {}, 'Uhrzeit der Erinnerung', $time),
-      h('button', { class: 'btn primary', 'data-testid': 'export-ics', onclick: exportCalendar }, 'Kalender-Erinnerungen erstellen')),
+      h('label', { class: 'time-field' }, 'Uhrzeit der Erinnerung', $time),
+      h('button', { type: 'button', class: 'btn primary', 'data-testid': 'export-ics', onclick: exportCalendar }, 'Kalender-Erinnerungen erstellen')),
     h('section', { class: 'panel' },
       h('h2', {}, '🔔 Mitteilungen der App'),
       h('p', {}, standalone
         ? 'Beim Öffnen der App gibt es eine Mitteilung und ein Badge am App-Symbol, wenn Pflanzen fällig sind.'
         : 'Tipp: Füge die App über „Teilen → Zum Home-Bildschirm“ hinzu, damit Mitteilungen und das App-Badge funktionieren.'),
-      h('p', { class: 'hint', 'data-testid': 'notif-state' }, `Status: ${{ granted: 'erlaubt', denied: 'abgelehnt', default: 'noch nicht gefragt', unsupported: 'nicht verfügbar' }[notif]}`),
-      notif === 'default' ? h('button', { class: 'btn', 'data-testid': 'enable-notifications', onclick: async () => { await requestNotifications(); go({ name: 'settings' }); } }, 'Mitteilungen erlauben') : null,
-      notif === 'granted' ? h('button', { class: 'btn', 'data-testid': 'test-notification', onclick: sendTestNotification }, 'Test-Mitteilung senden') : null),
+      h('p', { class: `hint notif-state ${notif}`, 'data-testid': 'notif-state' }, `Status: ${{ granted: 'erlaubt', denied: 'abgelehnt', default: 'noch nicht gefragt', unsupported: 'nicht verfügbar' }[notif]}`),
+      notif === 'default' ? h('button', { type: 'button', class: 'btn', 'data-testid': 'enable-notifications', onclick: async () => { await requestNotifications(); go({ name: 'settings' }); } }, 'Mitteilungen erlauben') : null,
+      notif === 'granted' ? h('button', { type: 'button', class: 'btn', 'data-testid': 'test-notification', onclick: sendTestNotification }, 'Test-Mitteilung senden') : null),
     h('section', { class: 'panel' },
       h('h2', {}, '💾 Sicherung'),
       h('p', {}, 'Alle Daten bleiben ausschließlich auf diesem Gerät. Fotos werden nie hochgeladen.'),
-      h('button', { class: 'btn', 'data-testid': 'export-backup', onclick: async () => download(new Blob([await store.exportBackup()], { type: 'application/json' }), 'pflanzen-backup.json') }, 'Backup exportieren'),
-      h('label', { for: 'import', class: 'btn' }, 'Backup importieren'), $import),
+      h('div', { class: 'btn-stack' },
+        h('button', { type: 'button', class: 'btn', 'data-testid': 'export-backup', onclick: async () => download(new Blob([await store.exportBackup()], { type: 'application/json' }), 'pflanzen-backup.json') }, 'Backup exportieren'),
+        h('label', { for: 'import', class: 'btn' }, 'Backup importieren')),
+      $import),
   );
 }
 
