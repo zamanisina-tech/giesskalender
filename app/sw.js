@@ -1,9 +1,9 @@
 // Service worker: offline app shell + notification clicks. Same-origin only.
-const VERSION = 'v4';
+const VERSION = 'v6';
 // Bump together with tools/fetch_vendor.py when the model or runtime changes (stale-model guard).
 const ASSET_VERSION = 'tjs-3.0.2+clip-b16-342fdf2';
-const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/store.js', 'js/schedule.js', 'js/classifier.js', 'js/reminders.js',
-  'data/plants.json', 'data/text-embeddings.json', 'data/prototypes.json', 'manifest.webmanifest',
+const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/store.js', 'js/schedule.js', 'js/classifier.js', 'js/reminders.js', 'js/jpeg.js',
+  'data/plants.json', 'data/text-embeddings.json', 'data/prototypes.json', 'data/match-center.json', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/apple-touch-icon.png'];
 // Cache names are namespaced by scope so other apps on the same origin (e.g. *.github.io) are never touched.
 const PREFIX = `giesskalender:${self.registration.scope}:`;

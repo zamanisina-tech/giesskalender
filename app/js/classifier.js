@@ -50,7 +50,8 @@ export function loadClassifier(base = new URL('../', import.meta.url).href) {
         getJSON(new URL('data/text-embeddings.json', base)),
         getJSON(new URL('data/prototypes.json', base)).catch(() => ({ labels: [], data: '', dim: 512, scale: 127 })),
       ]);
-      return { processor, model, text, protos: decodePrototypes(protos) };
+      const decoded = decodePrototypes(protos);
+      return { processor, model, text, protos: decoded };
     })();
     ready.catch(() => { ready = null; });
   }
@@ -82,7 +83,7 @@ export async function classify(blob, userRefs = [], embedding = null) {
   const c = await loadClassifier();
   if (!c.protos.labels.length) {
     // a transient failure fetching the prototypes must not disable kNN until the next reload
-    try { c.protos = decodePrototypes(await getJSON(new URL('../data/prototypes.json', import.meta.url))); } catch { /* text-only */ }
+    try { c.protos = decodePrototypes(await getJSON(new URL("../data/prototypes.json", import.meta.url))); } catch { /* text-only */ }
   }
   const img = embedding || await embedImage(blob);
   return rank(img, c, userRefs);
@@ -103,4 +104,66 @@ export function rank(img, { text, protos }, userRefs = []) {
   const ex = logits.map((l) => Math.exp(l - m));
   const z = ex.reduce((a, b) => a + b, 0);
   return text.labels.map((id, i) => ({ id, score: ex[i] / z })).sort((a, b) => b.score - a.score);
+}
+
+
+// ---------- matching against the user's own plants ----------
+// Her photos share a lot of background (same shelf, tray, several plants per picture), so raw cosine
+// similarity between *different* plants is already ~0.85. Subtracting the mean reference embedding
+// removes that shared "houseplant photo" component; calibrated on augmented copies of her photos
+// (tools/ / README): score ≥ MATCH_MIN with margin ≥ MATCH_MARGIN was correct in 98 % of cases.
+export const MATCH_MIN = 0.5;
+export const MATCH_MARGIN = 0.05;
+
+let centerPromise;
+
+function loadMatchCenter() {
+  if (!centerPromise) {
+    centerPromise = getJSON(new URL('../data/match-center.json', import.meta.url)).then(({ vector }) => {
+      if (!Array.isArray(vector) || vector.length !== 512 ||
+          !vector.every((x) => Number.isFinite(x) && Math.abs(x) <= 1)) throw new Error('Ungültiger Vergleichsvektor');
+      return Float32Array.from(vector);
+    });
+    centerPromise.catch(() => { centerPromise = undefined; });
+  }
+  return centerPromise;
+}
+
+function centered(v, center) {
+  if (v.length !== center.length) return null;
+  const norm = Math.hypot(...v);
+  if (!norm || !Number.isFinite(norm)) return null;
+  const out = Float32Array.from(v, (x, k) => x / norm - center[k]);
+  return out.some((x) => x !== 0) ? normalize(out) : null;
+}
+
+/**
+ * Rank the user's own plants by similarity to `img` (unit embedding).
+ * `plants`: [{uid, refs: [vec, ...]}]. Returns [{uid, score}] best first and whether the best is confident.
+ */
+export function rankOwnPlants(img, plants, center) {
+  const q = centered(img, center);
+  const ranked = [];
+  if (!q) return { ranked, confident: false };
+  for (const { uid, refs } of plants) {
+    let score = -Infinity;
+    for (const ref of refs) {
+      const r = centered(ref, center);
+      if (r) score = Math.max(score, dot(r, q));
+    }
+    if (score !== -Infinity) ranked.push({ uid, score: Math.max(-1, Math.min(1, score)) });
+  }
+  ranked.sort((a, b) => b.score - a.score);
+  const [first, second] = ranked;
+  const confident = !!first && first.score >= MATCH_MIN && first.score - (second ? second.score : -1) >= MATCH_MARGIN;
+  return { ranked, confident };
+}
+
+export async function matchOwnPlants(img, plants) {
+  // A transient fetch error can be retried. Raw cosine still provides suggestions,
+  // but confidence thresholds were calibrated only with the frozen center.
+  const center = await loadMatchCenter().catch(() => null);
+  if (center) return rankOwnPlants(img, plants, center);
+  const { ranked } = rankOwnPlants(img, plants, new Float32Array(512));
+  return { ranked, confident: false };
 }
