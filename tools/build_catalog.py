@@ -216,10 +216,13 @@ def validate_species(p, valid_groups=None):
     if "inat_id" in p:
         if not isinstance(p["inat_id"], int) or isinstance(p["inat_id"], bool) or p["inat_id"] <= 0:
             raise ValueError(f"{sid}: invalid inat_id {p['inat_id']!r}")
-    for a in p.get("aliases", []):
-        _check_clean_str(a, sid, "aliases", max_len=60)
-        if len(a) < 2:
-            raise ValueError(f"{sid}: alias too short: {a!r}")
+    if "aliases" in p:
+        if not isinstance(p["aliases"], list):
+            raise ValueError(f"{sid}: aliases must be a list")
+        for a in p["aliases"]:
+            _check_clean_str(a, sid, "aliases", max_len=60)
+            if len(a) < 2:
+                raise ValueError(f"{sid}: alias too short: {a!r}")
 
 
 def main():

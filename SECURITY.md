@@ -109,15 +109,17 @@ bestätigte Benutzerfotos (`userRefs`) und fällt bei fehlender oder ungültiger
 automatisch auf reine Text-Embeddings zurück.
 
 Härtung nach Codex-Audit:
-- **Build-Skripte:** `tools/fetch_references.py` erzwingt HTTPS auf Port 443 und eine Host-Allowlist
-  inkl. Redirect-Prüfung (SSRF-Schutz), eine gemeinsame Gesamt-Deadline über Retries und Chunks,
-  Pillow-Größenprüfung vor dem Dekodieren (`Image.MAX_IMAGE_PIXELS` + `im.size`), positive Integer-Foto-IDs
-  mit Pfad-Containment-Prüfung, `.tmp`-Staging, Validierung vorhandener Bilder und Non-Zero-Exit bei
-  Teilfehlern. `tools/build_catalog.py` begrenzt Wikidata-Antworten auf 10 MB, entfernt Unicode-Steuer-/Formatzeichen
-  (`Cc`/`Cf`) und prüft alle generierten Felder mit regulären Exceptions. `tools/build_prototypes.py`
-  nutzt SHA-256-Inhalts-Fingerprints (Fotos + ONNX-Modell + Resample) ohne Legacy-Vertrauen, prüft
-  Vektor-Dimensionen, Endlichkeit und Normen und veröffentlicht `plants.json` und `prototypes.json`
-  gestaged mit automatischem Rollback bei Fehler im zweiten Rename.
+- **Build-Skripte:** `tools/fetch_references.py` nutzt manuelle per-Hop-HTTPS-Verbindungen auf Port 443
+  mit Host-Allowlist (inkl. Redirect-Prüfung ohne Draining von Redirect-Bodies), eine abbrechbare
+  gemeinsame Gesamt-Deadline über Verbindung, Redirects, Reads und Retries, Pillow-Größenprüfung vor dem
+  Dekodieren (`Image.MAX_IMAGE_PIXELS` + `im.size`), vollständige Decode-Prüfung lokal gecachter Bilder,
+  positive Integer-Foto-IDs mit Pfad-Containment-Prüfung, `.tmp`-Staging und Non-Zero-Exit bei Taxon- oder
+  Foto-Downloadfehlern. `tools/build_catalog.py` begrenzt Wikidata-Antworten auf 10 MB, entfernt
+  Unicode-Steuer-/Formatzeichen (`Cc`/`Cf`) und prüft alle generierten Felder (inkl. `list`-Typ für
+  `aliases`) mit regulären Exceptions. `tools/build_prototypes.py` nutzt SHA-256-Inhalts-Fingerprints
+  (Fotos + ONNX-Modell + Resample) ohne Legacy-Vertrauen, prüft Vektor-Dimensionen, Endlichkeit und Normen
+  und veröffentlicht `plants.json` und `prototypes.json` im Offline-Single-Writer-Build gestaged mit
+  vorgestagtem Backup und Best-Effort-Rollback (inkl. expliziter Fehlermeldung, falls auch der Rollback scheitert).
 - **Laufzeit & Service Worker:** `decodePrototypes()` in `app/js/classifier.js` prüft festes Format
   (`dim === 512`, `scale === 127`, signed int8 `[-127, 127]`, exakte Bytelänge), Float32-Endlichkeit,
   Nahe-Einheitsnorm (`0.9–1.1`) und Label-Zugehörigkeit zum Textkatalog für sauberen Fallback. `app/sw.js`

@@ -230,8 +230,10 @@ def stage_file(target, text):
 def publish_pair(plants_text, protos_text):
     tmp_plants = None
     tmp_protos = None
-    prev_plants = PLANTS.read_bytes() if PLANTS.exists() else None
+    backup_plants = None
     try:
+        if PLANTS.exists():
+            backup_plants = stage_file(PLANTS, PLANTS.read_text(encoding="utf-8"))
         tmp_plants = stage_file(PLANTS, plants_text)
         tmp_protos = stage_file(PROTOS, protos_text)
         parsed_plants = json.loads(tmp_plants.read_text(encoding="utf-8"))
@@ -243,22 +245,18 @@ def publish_pair(plants_text, protos_text):
         try:
             os.replace(tmp_protos, PROTOS)
             tmp_protos = None
-        except Exception:
-            if prev_plants is not None:
-                fd, rb = tempfile.mkstemp(dir=PLANTS.parent, prefix=".plants.rollback_", suffix=".tmp")
+        except Exception as pub_err:
+            if backup_plants is not None:
                 try:
-                    with os.fdopen(fd, "wb") as f:
-                        f.write(prev_plants)
-                    os.chmod(rb, 0o644)
-                    os.replace(rb, PLANTS)
-                except Exception:
-                    try:
-                        os.unlink(rb)
-                    except OSError:
-                        pass
+                    os.replace(backup_plants, PLANTS)
+                    backup_plants = None
+                except Exception as rb_err:
+                    raise RuntimeError(
+                        f"publish failed ({pub_err}) and rollback failed ({rb_err})"
+                    ) from pub_err
             raise
     finally:
-        for t in (tmp_plants, tmp_protos):
+        for t in (tmp_plants, tmp_protos, backup_plants):
             if t is not None:
                 try:
                     t.unlink()

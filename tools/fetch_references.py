@@ -4,13 +4,16 @@
 Only species names are sent. Photos are cached in build-cache/refs/<id>/ (gitignored) and are
 NEVER shipped – only their CLIP embeddings end up in the app (see build_prototypes.py).
 """
+import http.client
 import io
 import json
 import os
 import pathlib
 import re
+import ssl
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -29,12 +32,16 @@ ALLOWED_HOSTS = frozenset({
     "inaturalist-open-data.s3.amazonaws.com",
     "static.inaturalist.org",
 })
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+MAX_REDIRECTS = 3
 MAX_API_BYTES = 2 * 1024 * 1024
 MAX_PHOTO_BYTES = 5 * 1024 * 1024
 MIN_DIM, MAX_DIM, MAX_PIXELS = 32, 8192, 25_000_000
 REQUEST_TIMEOUT = 15
 TOTAL_DEADLINE = 45
 MAX_BACKOFF = 30
+SSL_CTX = ssl.create_default_context()
 
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
 
@@ -52,14 +59,19 @@ def validate_url(url):
     return url
 
 
+def resolve_redirect(current_url, location):
+    if not location:
+        raise ValueError("redirect missing Location header")
+    abs_url = urllib.parse.urljoin(current_url, location)
+    return validate_url(abs_url)
+
+
 class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Compatibility helper retained for unit tests; transfers use manual per-hop HTTPS."""
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        abs_url = urllib.parse.urljoin(req.full_url, newurl)
-        validate_url(abs_url)
+        abs_url = resolve_redirect(req.full_url, newurl)
         return super().redirect_request(req, fp, code, msg, headers, abs_url)
-
-
-OPENER = urllib.request.build_opener(SafeRedirectHandler())
 
 
 def safe_subdir(species_id):
@@ -89,23 +101,17 @@ def safe_dest(species_dir, fname):
     return resolved_dest
 
 
-def retry_wait(err, attempt):
-    ra = (
-        (err.headers or {}).get("Retry-After")
-        if isinstance(err, urllib.error.HTTPError) and hasattr(err, "headers")
-        else None
-    )
-    if ra and str(ra).strip().isdigit():
-        return min(int(str(ra).strip()), MAX_BACKOFF)
+def retry_wait(retry_after, attempt):
+    if retry_after and str(retry_after).strip().isdigit():
+        return min(int(str(retry_after).strip()), MAX_BACKOFF)
     return min(5 * (2 ** attempt), MAX_BACKOFF)
 
 
-def _set_response_timeout(resp, seconds):
+def _abort_connection(conn, aborted):
+    aborted.set()
     try:
-        sock = resp.fp.raw._sock
-        if sock is not None:
-            sock.settimeout(seconds)
-    except AttributeError:
+        conn.close()
+    except OSError:
         pass
 
 
@@ -113,45 +119,83 @@ def fetch_bytes(url, max_bytes, tries=4, total_deadline=TOTAL_DEADLINE):
     validate_url(url)
     deadline = time.monotonic() + total_deadline
     for attempt in range(tries):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"total download deadline exceeded for {url}")
-        try:
-            req = urllib.request.Request(url, headers=UA)
-            with OPENER.open(req, timeout=min(REQUEST_TIMEOUT, remaining)) as r:
-                validate_url(r.geturl())
+        current_url = url
+        retry_after = None
+        last_err = None
+        for hop in range(MAX_REDIRECTS + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"total download deadline exceeded for {url}")
+            parsed = urllib.parse.urlsplit(validate_url(current_url))
+            path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
+            conn = http.client.HTTPSConnection(
+                parsed.hostname,
+                parsed.port or 443,
+                timeout=min(REQUEST_TIMEOUT, remaining),
+                context=SSL_CTX,
+            )
+            aborted = threading.Event()
+            timer = threading.Timer(remaining, _abort_connection, args=(conn, aborted))
+            timer.daemon = True
+            timer.start()
+            try:
+                conn.request("GET", path, headers=UA)
+                resp = conn.getresponse()
+                if resp.status in REDIRECT_STATUSES:
+                    loc = resp.getheader("Location")
+                    if hop == MAX_REDIRECTS:
+                        raise ValueError(f"too many redirects for {url}")
+                    current_url = resolve_redirect(current_url, loc)
+                    continue  # finally closes conn immediately without draining redirect body
+                if resp.status in RETRY_STATUSES:
+                    retry_after = resp.getheader("Retry-After")
+                    last_err = urllib.error.HTTPError(
+                        current_url, resp.status, resp.reason, resp.headers, None
+                    )
+                    break
+                if resp.status != 200:
+                    raise urllib.error.HTTPError(
+                        current_url, resp.status, resp.reason, resp.headers, None
+                    )
                 chunks, total = [], 0
                 while True:
                     remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                    if remaining <= 0 or aborted.is_set():
                         raise TimeoutError(f"total download deadline exceeded for {url}")
-                    _set_response_timeout(r, min(REQUEST_TIMEOUT, remaining))
-                    chunk = r.read(65536)
+                    if conn.sock is not None:
+                        conn.sock.settimeout(min(REQUEST_TIMEOUT, remaining))
+                    chunk = resp.read(65536)
                     if not chunk:
                         break
                     total += len(chunk)
                     if total > max_bytes:
                         raise ValueError(f"response exceeds {max_bytes} bytes: {url}")
                     chunks.append(chunk)
+                if aborted.is_set():
+                    raise TimeoutError(f"total download deadline exceeded for {url}")
                 return b"".join(chunks)
-        except urllib.error.HTTPError as e:
-            if e.code not in (429, 500, 502, 503, 504) or attempt == tries - 1:
-                raise
-            wait = retry_wait(e, attempt)
-            remaining = deadline - time.monotonic()
-            if wait >= remaining:
-                raise TimeoutError(f"retry wait exceeds remaining deadline for {url}") from e
-            print(f"  HTTP {e.code} for {url[:60]}, waiting {wait}s", flush=True)
-            time.sleep(wait)
-        except (urllib.error.URLError, TimeoutError, OSError) as e:
-            if attempt == tries - 1:
-                raise
-            wait = retry_wait(e, attempt)
-            remaining = deadline - time.monotonic()
-            if wait >= remaining:
-                raise TimeoutError(f"retry wait exceeds remaining deadline for {url}") from e
-            print(f"  transient error ({e}) for {url[:60]}, waiting {wait}s", flush=True)
-            time.sleep(wait)
+            except (http.client.HTTPException, TimeoutError, OSError) as e:
+                if aborted.is_set() or time.monotonic() >= deadline:
+                    raise TimeoutError(f"total download deadline exceeded for {url}") from e
+                last_err = e
+                break
+            finally:
+                timer.cancel()
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        if last_err is None:
+            raise ValueError(f"failed to fetch {url}")
+        if attempt == tries - 1:
+            raise last_err
+        wait = retry_wait(retry_after, attempt)
+        remaining = deadline - time.monotonic()
+        if wait >= remaining:
+            raise TimeoutError(f"retry wait exceeds remaining deadline for {url}") from last_err
+        print(f"  retryable error ({last_err}) for {url[:60]}, waiting {wait}s", flush=True)
+        time.sleep(wait)
 
 
 def normalize_jpeg(raw):
@@ -176,7 +220,7 @@ def is_valid_local_image(path):
             w, h = im.size
             if w < MIN_DIM or h < MIN_DIM or w > MAX_DIM or h > MAX_DIM or w * h > MAX_PIXELS:
                 return False
-            im.verify()
+            im.load()
         return True
     except Exception:
         return False
@@ -256,15 +300,16 @@ def fetch_taxon(p):
         pid, u = item
         fname = f"inat_{pid}.jpg"
         if fname in used_names:
-            return None
+            return ("skip", None)
         try:
             raw = fetch_bytes(u, MAX_PHOTO_BYTES, tries=3)
             jpg = normalize_jpeg(raw)
-            return (fname, jpg)
+            return ("ok", (fname, jpg))
         except Exception as e:
             print("  skip", u, e, flush=True)
-            return None
+            return ("err", str(e))
 
+    download_errors = 0
     # Fetch in bounded chunks until we reach N validated files or exhaust candidates
     for i in range(0, len(candidates), 8):
         if have >= N:
@@ -272,16 +317,23 @@ def fetch_taxon(p):
         batch = candidates[i:i + 8]
         with ThreadPoolExecutor(4) as ex:
             results = list(ex.map(download_one, batch))
-        for res in results:
-            if not res or have >= N:
+        for status, payload in results:
+            if status == "err":
+                download_errors += 1
                 continue
-            fname, jpg = res
+            if status != "ok" or have >= N:
+                continue
+            fname, jpg = payload
             if fname in used_names:
                 continue
             atomic_write(out, fname, jpg)
             used_names.add(fname)
             have += 1
     print(p["id"], p["inat"], tid, have, flush=True)
+    if download_errors > 0 and (have < N or have == len(existing)):
+        raise RuntimeError(
+            f"{p['id']}: {download_errors} photo download failures ({have}/{N} cached)"
+        )
 
 
 def main():
