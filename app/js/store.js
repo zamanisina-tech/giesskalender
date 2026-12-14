@@ -1,4 +1,5 @@
 // Local persistence (IndexedDB). All data stays on the device.
+import { stripJpegMetadata } from './jpeg.js';
 
 const DB_NAME = 'pflanzen';
 const DB_VERSION = 1;
@@ -60,6 +61,44 @@ export const putPlant = async (p) => {
   return v;
 };
 export const deletePlant = (uid) => tx('plants', 'readwrite', (s) => s.delete(uid));
+
+/**
+ * Read-modify-write of ONE plant inside a single readwrite transaction, so concurrent actions
+ * (water, undo, learn a photo, save the detail form) never overwrite each other with stale copies.
+ * `mutate(draft)` edits plain fields (not the photo) and may return false to skip.
+ * `photo` (Blob) replaces the photo. Returns the saved plant (with Blob photo) or null if the
+ * plant no longer exists (deleted meanwhile) or the mutation was skipped.
+ */
+export async function updatePlant(uid, mutate, { photo } = {}) {
+  const photoRow = photo ? { type: photo.type, bytes: await photo.arrayBuffer() } : undefined;
+  let saved = null;
+  let failure = null;
+  try {
+    await tx('plants', 'readwrite', (s) => {
+      const get = s.get(uid);
+      get.onsuccess = () => {
+        try {
+          const raw = get.result;
+          if (!raw) return;
+          const draft = { ...raw, history: [...(raw.history || [])], refs: [...(raw.refs || [])] };
+          delete draft.photo;
+          if (mutate(draft) === false) return;
+          const v = validatePlant({ ...draft, uid: raw.uid, photo: null });
+          const row = { ...v, photo: photoRow !== undefined ? photoRow : raw.photo ?? null };
+          s.put(row);
+          saved = hydrate(row);
+        } catch (e) {
+          failure = e;
+          s.transaction.abort();
+        }
+      };
+      return get;
+    });
+  } catch (e) {
+    throw failure || e;
+  }
+  return saved;
+}
 export const getKV = (k, def = null) => tx('kv', 'readonly', (s) => s.get(k)).then((v) => (v === undefined ? def : v));
 export const setKV = (k, v) => tx('kv', 'readwrite', (s) => s.put(v, k));
 
@@ -71,6 +110,23 @@ export function newUid() {
 const UID_RE = /^[a-f0-9]{24}$/;
 const SPECIES_RE = /^[a-z_]{2,40}$/;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export const MAX_REFS = 12;
+
+function validVector(v) {
+  if (!(Array.isArray(v) || ArrayBuffer.isView(v)) || v.length !== 512) return null;
+  const arr = Array.from(v);
+  if (!arr.every((x) => typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= 1)) return null;
+  const norm = Math.hypot(...arr);
+  if (norm < Number.EPSILON) return null;
+  // Preserve unit CLIP vectors as stored. Legacy non-unit vectors also feed species kNN.
+  return Math.abs(norm - 1) <= 1e-6 ? arr : arr.map((x) => x / norm);
+}
+
+/** All reference embeddings of a plant (main photo first). */
+export function plantRefs(p) {
+  return [p.embedding, ...(p.refs || [])].filter(Boolean);
+}
 
 function validDate(value) {
   if (typeof value !== 'string' || !DATE_RE.test(value) || value.startsWith('0000-')) return false;
@@ -90,15 +146,20 @@ export function validatePlant(p) {
   const ci = p.customInterval == null ? null : Math.round(p.customInterval);
   if (ci !== null && !(ci >= 1 && ci <= 90)) throw new Error('Intervall muss zwischen 1 und 90 Tagen liegen');
   const history = Array.isArray(p.history) ? p.history.filter(validDate).slice(-100) : [];
-  let embedding = null;
-  if ((Array.isArray(p.embedding) || ArrayBuffer.isView(p.embedding)) && p.embedding.length === 512) {
-    const arr = Array.from(p.embedding);
-    if (arr.every(Number.isFinite)) embedding = arr;
+  const embedding = validVector(p.embedding);
+  // extra reference embeddings of the same plant (confirmed photos) – newest last, capped
+  const refs = [];
+  if (Array.isArray(p.refs)) {
+    for (let i = p.refs.length - 1; i >= 0 && refs.length < MAX_REFS; i--) {
+      const ref = validVector(p.refs[i]);
+      if (ref) refs.push(ref);
+    }
+    refs.reverse();
   }
   const photo = p.photo instanceof Blob && /^image\/(jpeg|png|webp)$/.test(p.photo.type) && p.photo.size < 5e6 ? p.photo : null;
   return {
     uid: p.uid, name, speciesId: p.speciesId ?? null, customInterval: ci, lastWatered: p.lastWatered,
-    history, embedding, photo, createdAt: typeof p.createdAt === 'string' ? p.createdAt.slice(0, 30) : new Date().toISOString(),
+    history, embedding, refs, photo, createdAt: typeof p.createdAt === 'string' ? p.createdAt.slice(0, 30) : new Date().toISOString(),
   };
 }
 
@@ -107,38 +168,117 @@ export function toISODate(d) {
   return `${String(x.getFullYear()).padStart(4, '0')}-${String(x.getMonth() + 1).padStart(2, '0')}-${String(x.getDate()).padStart(2, '0')}`;
 }
 
-/** Backup export (without photos/embeddings to keep it small and private). */
-export async function exportBackup() {
-  const plants = (await listPlants()).map(({ photo, embedding, ...rest }) => rest);
-  return JSON.stringify({ format: 'pflanzen-backup', version: 1, plants }, null, 2);
+function toBase64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+
+/**
+ * Backup export. Default: plan only (small). `full`: also photos + reference embeddings, so the
+ * plant database (photo matching) can be moved to another device.
+ */
+export async function exportBackup({ full = false } = {}) {
+  const plants = await listPlants();
+  if (!full) {
+    const slim = plants.map(({ photo, embedding, refs, ...rest }) => rest);
+    return JSON.stringify({ format: 'pflanzen-backup', version: 1, plants: slim }, null, 2);
+  }
+  const rows = [];
+  for (const { photo, ...rest } of plants) {
+    rows.push({ ...rest, photo: photo ? toBase64(new Uint8Array(await photo.arrayBuffer())) : null });
+  }
+  return JSON.stringify({ format: 'pflanzen-backup', version: 2, plants: rows });
+}
+
+const MAX_PHOTO_BYTES = 3e6;
+
+/** Decode, sanitize and verify one untrusted JPEG before opening the write transaction. */
+async function decodePhoto(b64) {
+  if (typeof b64 !== 'string' || b64.length > 4 * Math.ceil(MAX_PHOTO_BYTES / 3) ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) throw new Error('Ungültiges Foto');
+  let bin;
+  try { bin = atob(b64); } catch { throw new Error('Ungültiges Foto'); }
+  if (bin.length > MAX_PHOTO_BYTES) throw new Error('Ungültiges Foto');
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  const clean = stripJpegMetadata(bytes);
+  const type = 'image/jpeg';
+  const url = URL.createObjectURL(new Blob([clean], { type }));
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+  } catch {
+    throw new Error('Ungültiges Foto');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  return { type, bytes: clean.buffer };
+}
+
+function exceedsUtf8Limit(text, limit) {
+  if (text.length > limit) return true;
+  const encoder = new TextEncoder();
+  const buffer = new Uint8Array(4096);
+  let bytes = 0;
+  for (let i = 0; i < text.length && bytes <= limit;) {
+    let end = i + buffer.length;
+    const tail = text.charCodeAt(end - 1);
+    if (tail >= 0xd800 && tail <= 0xdbff) end--;
+    const { read, written } = encoder.encodeInto(text.slice(i, end), buffer);
+    i += read;
+    bytes += written;
+  }
+  return bytes > limit;
 }
 
 /** Backup import – treats the file as untrusted input. Returns number of imported plants. */
 export async function importBackup(text, knownSpecies) {
-  if (typeof text !== 'string' || text.length > 2e6 || new TextEncoder().encode(text).length > 2e6) throw new Error('Datei zu groß');
+  if (typeof text !== 'string' || text.length > 60e6) throw new Error('Datei zu groß');
   let data;
   try { data = JSON.parse(text); } catch { throw new Error('Keine gültige Backup-Datei'); }
-  if (!data || data.format !== 'pflanzen-backup' || data.version !== 1 || !Array.isArray(data.plants)) {
+  if (!data || data.format !== 'pflanzen-backup' || ![1, 2].includes(data.version) || !Array.isArray(data.plants)) {
     throw new Error('Keine gültige Backup-Datei');
   }
+  // The text length check is cheap and precedes parsing. Count UTF-8 bytes for non-ASCII input
+  // as well, without allocating an encoded copy of the entire backup.
+  const full = data.version === 2;
+  if (exceedsUtf8Limit(text, full ? 60e6 : 2e6)) throw new Error('Datei zu groß');
   if (data.plants.length > 500) throw new Error('Zu viele Einträge');
   const seen = new Set();
   const valid = data.plants.map((p) => {
-    const v = validatePlant({ ...p, photo: null, embedding: null });
+    if (!p || typeof p !== 'object') throw new Error('Ungültige Pflanze');
+    const v = validatePlant({
+      uid: p.uid, name: p.name, speciesId: p.speciesId, customInterval: p.customInterval,
+      lastWatered: p.lastWatered, history: p.history, createdAt: p.createdAt,
+      embedding: full ? p.embedding : null, refs: full ? p.refs : [],
+    });
     if (seen.has(v.uid)) throw new Error('Doppelte Pflanzen-ID');
     seen.add(v.uid);
     if (v.speciesId && !knownSpecies.has(v.speciesId)) v.speciesId = null;
     return v;
   });
+  // Decode sequentially to bound peak image memory. All awaits precede the write transaction.
+  for (let i = 0; full && i < valid.length; i++) {
+    const { photo } = data.plants[i];
+    if (photo != null) valid[i].photo = await decodePhoto(photo);
+  }
   if (valid.length) await tx('plants', 'readwrite', (s) => {
     for (const p of valid) {
+      if (full) {
+        s.put(p);
+        continue;
+      }
       const get = s.get(p.uid);
       get.onsuccess = () => {
         const existing = get.result;
+        const sameSpecies = existing && existing.speciesId === p.speciesId;
         s.put({
           ...p,
           photo: existing?.photo ?? null,
-          embedding: existing && existing.speciesId === p.speciesId ? existing.embedding ?? null : null,
+          embedding: sameSpecies ? existing.embedding ?? null : null,
+          refs: sameSpecies ? existing.refs ?? [] : [],
         });
       };
     }
