@@ -159,10 +159,11 @@ def test_v2_roundtrip_restores_refs_without_photo_and_caps_learning(page, server
         const indices = store.plantRefs(restored).map(ref => ref.indexOf(1));
         await store.importBackup(backup({ ...plant, embedding: null, refs: [] }), new Set());
         const empty = await store.getPlant(plant.uid);
+        const normalized = await store.putPlant({ ...plant, embedding: Array(512).fill(0.25) });
         return [indices, restored.photo, restored.embedding, Object.hasOwn(restored, '__proto__'),
-                Object.prototype.polluted === undefined, empty.refs];
+                Object.prototype.polluted === undefined, empty.refs, Math.hypot(...normalized.embedding)];
     }""")
-    assert result == [list(range(8, 20)), None, None, False, True, []]
+    assert result == [list(range(8, 20)), None, None, False, True, [], pytest.approx(1)]
     assert_clean(page, server)
 
 

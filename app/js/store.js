@@ -79,7 +79,10 @@ function validVector(v) {
   if (!(Array.isArray(v) || ArrayBuffer.isView(v)) || v.length !== 512) return null;
   const arr = Array.from(v);
   if (!arr.every((x) => typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= 1)) return null;
-  return Math.hypot(...arr) > 0 ? arr : null;
+  const norm = Math.hypot(...arr);
+  if (norm < Number.EPSILON) return null;
+  // Preserve unit CLIP vectors as stored. Legacy non-unit vectors also feed species kNN.
+  return Math.abs(norm - 1) <= 1e-6 ? arr : arr.map((x) => x / norm);
 }
 
 /** All reference embeddings of a plant (main photo first). */
