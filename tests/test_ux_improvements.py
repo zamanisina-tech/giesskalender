@@ -12,6 +12,7 @@ from PIL import Image
 from playwright.sync_api import expect
 
 from conftest import wait_js
+from test_catalog import PLANTS
 from test_e2e import MODEL_TIMEOUT, NOW, assert_clean, card, open_app
 
 
@@ -309,23 +310,25 @@ def test_vacation_horizons_and_share_copy_download(page, server):
 
 
 def test_detail_search_keeps_current_species_and_filters_catalog(page, server):
+    count = len(PLANTS)
+    assert count >= 350
     open_app(page, server)
     seed(page, plant(speciesId="pilea"))
     detail(page)
     search = page.get_by_test_id("detail-species-search")
     select = page.get_by_test_id("detail-species")
-    expect(search).to_have_attribute("placeholder", re.compile(r"169 Arten"))
-    expect(select.locator("option")).to_have_count(170)
+    expect(search).to_have_attribute("placeholder", re.compile(rf"\b{count} Arten\b"))
+    expect(select.locator("option")).to_have_count(count + 1)
     search.fill("kein passender suchbegriff")
     expect(select.locator("option").first).to_contain_text("0 Treffer")
     expect(select.locator("option")).to_have_count(2)
     expect(select).to_have_value("pilea")
     search.fill("aloe")
     expect(select.locator("option[value=aloe]")).to_contain_text("Aloe")
-    assert 2 < select.locator("option").count() < 170
+    assert 2 < select.locator("option").count() < count + 1
     select.select_option("aloe")
     search.fill("")
-    expect(select.locator("option")).to_have_count(170)
+    expect(select.locator("option")).to_have_count(count + 1)
     page.get_by_test_id("detail-save").click()
     expect(card(page, "Farn")).to_contain_text("Aloe")
     assert stored(page)["speciesId"] == "aloe"

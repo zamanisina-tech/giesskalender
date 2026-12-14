@@ -304,19 +304,90 @@ async function normalizePhoto(file) {
 // ---------- species search (filters the native select; iOS ignores hidden <option>s, so options are rebuilt) ----------
 const fold = (t) => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
-export function matchSpecies(s, q) {
-  const words = fold(q).split(/\s+/).filter(Boolean);
-  const hay = fold([s.de, s.latin, ...(s.aliases || []), s.family || ''].join(' '));
+// Fallback group mapping for the original 50 curated species (whose JSON keeps original fields untouched)
+const FALLBACK_GROUP = {
+  pilea: 'trop_moderate', pilosocereus: 'cactus', euphorbia_trigona: 'succulent', pelargonium: 'balcony',
+  schlumbergera: 'epi_cactus', gymnocalycium: 'cactus', echinopsis: 'cactus', cleistocactus: 'cactus',
+  gasteria: 'succ_shade', aloe: 'succulent', coleus: 'trop_moist', epipremnum: 'trop_moderate',
+  narcissus: 'flowering', ficus_elastica: 'trop_moderate', peperomia: 'trop_dry', ctenanthe: 'trop_moist',
+  calathea: 'trop_moist', monstera: 'trop_moderate', sansevieria: 'succ_shade', zamioculcas: 'trop_dry',
+  spathiphyllum: 'trop_moist', phalaenopsis: 'orchid', ficus_benjamina: 'trop_moderate', ficus_lyrata: 'trop_moderate',
+  philodendron: 'trop_moderate', dracaena: 'trop_dry', yucca: 'trop_dry', chlorophytum: 'trop_moderate',
+  strelitzia: 'trop_moderate', maranta: 'trop_moist', anthurium: 'flowering', hoya: 'trop_dry',
+  crassula: 'succulent', echeveria: 'succulent', haworthia: 'succ_shade', alocasia: 'trop_moist',
+  tradescantia: 'trop_moderate', begonia: 'trop_moist', kentia: 'palm', dypsis: 'palm',
+  hedera: 'trop_moderate', nephrolepis: 'fern', poinsettia: 'flowering', hippeastrum: 'flowering',
+  kalanchoe: 'succulent', basil: 'herb', rosmarinus: 'herb', senecio: 'succulent',
+  cactus_generic: 'cactus', succulent_generic: 'succulent',
+};
+
+const GROUP_KEYWORDS = {
+  trop_dry: 'zimmerpflanze zimmerpflanzen grünpflanze blattpflanze',
+  trop_moderate: 'zimmerpflanze zimmerpflanzen grünpflanze blattpflanze',
+  trop_moist: 'zimmerpflanze zimmerpflanzen grünpflanze blattpflanze',
+  palm: 'palme palmen zimmerpflanze zimmerpflanzen',
+  bromeliad: 'bromelie bromelien zimmerpflanze zimmerpflanzen',
+  balcony: 'balkon balkonpflanze balkonpflanzen terrasse blumenkasten draußen',
+  container: 'kübel kübelpflanze kübelpflanzen terrasse balkon draußen',
+  herb: 'kräuter kraut küchenkräuter gewürz balkon',
+  edible: 'gemüse obst nutzpflanze beeren naschbalkon balkon essbar',
+  succulent: 'sukkulente sukkulenten dickblatt zimmerpflanze',
+  succ_shade: 'sukkulente sukkulenten dickblatt zimmerpflanze',
+  cactus: 'kaktus kakteen sukkulente sukkulenten',
+  epi_cactus: 'kaktus kakteen sukkulente sukkulenten',
+  flowering: 'blühend blühpflanze blühpflanzen blume blumen zwiebelblume zimmerpflanze',
+  orchid: 'orchidee orchideen blühpflanze zimmerpflanze',
+  fern: 'farn farne zimmerpflanze',
+  bog: 'fleischfressend karnivore sumpfpflanze moorpflanze zimmerpflanze',
+};
+
+export const SPECIES_CATEGORIES = [
+  { id: 'all', label: 'Alle', groups: null },
+  { id: 'indoor', label: 'Zimmerpflanzen', groups: new Set(['trop_dry', 'trop_moderate', 'trop_moist', 'palm', 'bromeliad']) },
+  { id: 'balcony', label: 'Balkon & Kübel', groups: new Set(['balcony', 'container']) },
+  { id: 'herb', label: 'Kräuter, Obst & Gemüse', groups: new Set(['herb', 'edible']) },
+  { id: 'succulent', label: 'Sukkulenten & Kakteen', groups: new Set(['succulent', 'succ_shade', 'cactus', 'epi_cactus']) },
+  { id: 'flowering', label: 'Blühpflanzen', groups: new Set(['flowering']) },
+  { id: 'special', label: 'Orchideen, Farne & Karnivoren', groups: new Set(['orchid', 'fern', 'bog']) },
+];
+
+export function speciesGroup(s) {
+  if (s.group) return s.group;
+  if (FALLBACK_GROUP[s.id]) return FALLBACK_GROUP[s.id];
+  const fam = (s.family || '').toLowerCase();
+  if (fam === 'cactaceae') return 'cactus';
+  if (fam === 'orchidaceae') return 'orchid';
+  if (fam === 'arecaceae') return 'palm';
+  if (fam === 'crassulaceae') return 'succulent';
+  return 'trop_moderate';
+}
+
+export function matchSpecies(s, q, category = 'all') {
+  const grp = speciesGroup(s);
+  if (category && category !== 'all') {
+    const cat = SPECIES_CATEGORIES.find((c) => c.id === category);
+    if (cat && cat.groups && !cat.groups.has(grp)) return false;
+  }
+  const words = fold(q || '').split(/\s+/).filter(Boolean);
+  if (!words.length) return true;
+  const hay = fold([s.de, s.latin, ...(s.aliases || []), s.family || '', GROUP_KEYWORDS[grp] || ''].join(' '));
   return words.every((w) => hay.includes(w));
 }
 
 function speciesSearch($select, { testId = 'species-search', emptyLabel = 'Art manuell wählen …' } = {}) {
   const all = [...species].sort((a, b) => a.de.localeCompare(b.de, 'de'));
-  const fill = (q) => {
-    const keep = $select.value;
-    const hits = q ? all.filter((s) => matchSpecies(s, q)) : all;
+  const catPrefix = testId.replace(/-search$/, '');
+  let activeCat = 'all';
+  const $q = h('input', { type: 'search', class: 'species-search', 'data-testid': testId, maxlength: 40,
+    placeholder: `Art suchen (${species.length} Arten) – z. B. Balkon, Kräuter, Kaktus`, autocomplete: 'off', enterkeyhint: 'search',
+    'aria-label': 'Pflanzenart suchen' });
+  const fill = (selectedId = $select.value) => {
+    const keep = selectedId || '';
+    const q = $q.value.trim();
+    const filtered = Boolean(q || activeCat !== 'all');
+    const hits = filtered ? all.filter((s) => matchSpecies(s, q, activeCat)) : all;
     $select.replaceChildren(
-      h('option', { value: '' }, q ? `${hits.length} Treffer – Art wählen …` : emptyLabel),
+      h('option', { value: '' }, filtered ? `${hits.length} Treffer – Art wählen …` : emptyLabel),
       ...hits.map((s) => h('option', { value: s.id }, `${s.de} – ${s.latin}`)));
     if (keep && !hits.some((s) => s.id === keep)) {
       const s = speciesById.get(keep); // never drop the current choice from the list
@@ -324,11 +395,36 @@ function speciesSearch($select, { testId = 'species-search', emptyLabel = 'Art m
     }
     $select.value = keep;
   };
-  const $q = h('input', { type: 'search', class: 'species-search', 'data-testid': testId, maxlength: 40,
-    placeholder: `Art suchen (${species.length} Arten) – z. B. Kaktus, Farn, Calathea`, autocomplete: 'off', enterkeyhint: 'search',
-    'aria-label': 'Pflanzenart suchen' });
-  $q.addEventListener('input', () => fill($q.value.trim()));
-  return $q;
+  const $chips = h('div', {
+    class: 'species-categories',
+    role: 'group',
+    'aria-label': 'Pflanzenkategorie filtern',
+    'data-testid': `${catPrefix}-categories`,
+  });
+  const chipBtns = SPECIES_CATEGORIES.map((cat) => {
+    const btn = h('button', {
+      type: 'button',
+      class: `chip${cat.id === activeCat ? ' active' : ''}`,
+      'aria-pressed': cat.id === activeCat ? 'true' : 'false',
+      'data-testid': `${catPrefix}-cat-${cat.id}`,
+      onclick: (e) => {
+        e.preventDefault();
+        activeCat = cat.id;
+        for (const { id, el } of chipBtns) {
+          const isAct = id === activeCat;
+          el.classList.toggle('active', isAct);
+          el.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+        }
+        fill();
+      },
+    }, cat.label);
+    $chips.append(btn);
+    return { id: cat.id, el: btn };
+  });
+  $q.addEventListener('input', () => fill());
+  const $wrap = h('div', { class: 'species-search-wrap' }, $q, $chips);
+  $wrap.sync = (selectedId) => fill(selectedId);
+  return $wrap;
 }
 
 async function renderAdd(g) {
@@ -342,9 +438,10 @@ async function renderAdd(g) {
   const $photoBtn = h('label', { for: 'photo', class: 'btn photo-btn' }, '📷 Foto aufnehmen oder auswählen');
   const $status = h('p', { class: 'hint recognition-status', 'data-testid': 'recognition-status', 'aria-live': 'polite' });
   const $suggest = h('div', { class: 'suggest', 'data-testid': 'suggestions' });
-  const $select = h('select', { 'data-testid': 'species-select', onchange: () => { state.manual = true; pick($select.value || null); } },
+  const $select = h('select', { 'data-testid': 'species-select', 'aria-label': 'Pflanzenart', onchange: () => { state.manual = true; pick($select.value || null); } },
     h('option', { value: '' }, 'Art manuell wählen …'),
     [...species].sort((a, b) => a.de.localeCompare(b.de, 'de')).map((s) => h('option', { value: s.id }, `${s.de} – ${s.latin}`)));
+  const $speciesSearch = speciesSearch($select);
   const $name = h('input', { type: 'text', maxlength: 60, required: true, 'data-testid': 'name', autocomplete: 'off', placeholder: 'z. B. Ufopflanze Wohnzimmer' });
   const $room = h('input', { type: 'text', maxlength: 40, list: 'room-suggestions', 'data-testid': 'room', autocomplete: 'off', placeholder: 'z. B. Wohnzimmer, Küche (optional)' });
   const $interval = h('input', { type: 'number', min: 1, max: 90, inputmode: 'numeric', 'data-testid': 'interval' });
@@ -358,7 +455,7 @@ async function renderAdd(g) {
   function pick(id) {
     state.speciesId = id;
     const sp = speciesById.get(id);
-    $select.value = id || '';
+    $speciesSearch.sync(id || '');
     for (const b of $suggest.querySelectorAll('button')) b.classList.toggle('active', b.dataset.id === id);
     if (sp) {
       if (!$name.value || $name.dataset.auto === '1') { $name.value = sp.de; $name.dataset.auto = '1'; }
@@ -475,7 +572,7 @@ async function renderAdd(g) {
       $preview,
       $photoBtn,
       $status, $own, $suggest,
-      speciesSearch($select),
+      $speciesSearch,
       h('div', { class: 'select-wrap' }, $select),
       $care,
       h('section', { class: 'panel form-panel' },
@@ -631,7 +728,7 @@ async function renderDetail(uid, g) {
   });
   $lastFert.addEventListener('input', () => { $lastFert.max = today(); });
   // species can be corrected later (e.g. when the photo recognition was wrong)
-  const $species = h('select', { 'data-testid': 'detail-species' },
+  const $species = h('select', { id: 'detail-species-select', 'data-testid': 'detail-species', 'aria-label': 'Pflanzenart' },
     h('option', { value: '' }, 'Unbekannte Art'),
     [...species].sort((a, b) => a.de.localeCompare(b.de, 'de')).map((x) => h('option', { value: x.id }, `${x.de} – ${x.latin}`)));
   $species.value = p.speciesId || '';
@@ -838,7 +935,8 @@ async function renderDetail(uid, g) {
     h('form', { class: 'form', onsubmit: save },
       h('section', { class: 'panel form-panel' },
         h('label', {}, 'Name', $name),
-        h('label', {}, 'Art',
+        h('div', { class: 'field' },
+          h('label', { class: 'field-label', for: 'detail-species-select' }, 'Art'),
           speciesSearch($species, { testId: 'detail-species-search', emptyLabel: 'Unbekannte Art' }),
           h('div', { class: 'select-wrap' }, $species)),
         h('label', {}, 'Standort / Zimmer', $room),

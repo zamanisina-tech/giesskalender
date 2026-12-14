@@ -968,7 +968,31 @@ textarea:focus {
 .btn.small { margin: 0; padding: 8px 14px; min-height: 44px; flex: none; width: auto; }
 
 /* species search above the species select */
-.species-search { margin: 0 0 8px; }
+.species-search-wrap { display: grid; gap: 8px; }
+.species-search { margin: 0; }
+.species-categories {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 2px 0 4px;
+  margin: 0;
+  -webkit-overflow-scrolling: touch;
+}
+.species-categories .chip {
+  flex: none;
+  padding: 6px 12px;
+  min-height: 44px;
+  font-size: 0.84rem;
+}
+.field {
+  display: grid;
+  gap: 6px;
+}
+.field-label {
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 500;
+}
 /* own-plant matching (find view, add hint) */
 .find-btn { width: 100%; margin: 0 0 12px; }
 .own-match { background: var(--surface); border: 1px solid var(--brand); border-radius: 14px; padding: 10px 14px; }

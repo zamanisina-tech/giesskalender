@@ -8,7 +8,7 @@ Build-time only; the app never contacts Wikidata. Existing species ids are never
   python3 tools/build_catalog.py            # uses cache when present
   python3 tools/build_catalog.py --refresh  # re-query Wikidata
 """
-import json, pathlib, re, sys, time, urllib.error, urllib.parse, urllib.request
+import json, os, pathlib, re, sys, tempfile, time, unicodedata, urllib.error, urllib.parse, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "app/data/plants.json"
@@ -19,6 +19,8 @@ UA = {"User-Agent": "houseplant-catalog-build/1.0 (offline build script)", "Acce
 
 API = "https://www.wikidata.org/w/api.php"
 FAMILY_RANK = "Q35409"
+MAX_API_BYTES = 10 * 1024 * 1024
+BAD_MARKUP_RE = re.compile(r"[<>{}\\]")
 
 
 def api(params, tries=8):
@@ -26,7 +28,16 @@ def api(params, tries=8):
     for attempt in range(tries):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
-                data = json.load(r)
+                chunks, total = [], 0
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_API_BYTES:
+                        raise ValueError(f"Wikidata response exceeds {MAX_API_BYTES} bytes")
+                    chunks.append(chunk)
+                data = json.loads(b"".join(chunks))
             if data.get("error", {}).get("code") == "maxlag":
                 raise urllib.error.HTTPError(url, 503, "maxlag", {}, None)
             if "error" in data:  # never fail silently
@@ -153,13 +164,65 @@ def best_item(entry):
     return items[0] if items else (None, None)
 
 
+def sanitize_text(s):
+    cleaned = "".join(c for c in str(s) if unicodedata.category(c) not in ("Cc", "Cf"))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def clean_names(names, exclude):
     seen, out = {n.casefold() for n in exclude}, []
     for n in names:
-        n = re.sub(r"\s+", " ", str(n)).strip()
-        if 2 <= len(n) <= 60 and n.casefold() not in seen and not re.search(r"[<>{}\\]", n):
+        n = sanitize_text(n)
+        if 2 <= len(n) <= 60 and n.casefold() not in seen and not BAD_MARKUP_RE.search(n):
             seen.add(n.casefold()); out.append(n)
     return out[:8]
+
+
+def _check_clean_str(val, sid, field, max_len=None):
+    if not isinstance(val, str) or not val:
+        raise ValueError(f"{sid}: {field} must be a non-empty string")
+    if any(unicodedata.category(c) in ("Cc", "Cf") for c in val):
+        raise ValueError(f"{sid}: {field} contains control/format characters")
+    if BAD_MARKUP_RE.search(val):
+        raise ValueError(f"{sid}: {field} contains disallowed markup characters")
+    if max_len is not None and len(val) > max_len:
+        raise ValueError(f"{sid}: {field} exceeds {max_len} characters")
+
+
+def validate_species(p, valid_groups=None):
+    sid = p.get("id")
+    if not isinstance(sid, str) or not ID_RE.fullmatch(sid):
+        raise ValueError(f"invalid species id: {sid!r}")
+    for k in ("summer", "winter"):
+        v = p.get(k)
+        if not isinstance(v, int) or isinstance(v, bool) or not (1 <= v <= 90):
+            raise ValueError(f"{sid}: {k} must be an integer in 1..90, got {v!r}")
+    for k in ("de", "latin", "light", "tip", "inat"):
+        _check_clean_str(p.get(k), sid, k)
+    if "group" in p:
+        _check_clean_str(p["group"], sid, "group")
+        if valid_groups is not None and p["group"] not in valid_groups:
+            raise ValueError(f"{sid}: unknown group {p['group']!r}")
+    en = p.get("en")
+    if not isinstance(en, list) or not en:
+        raise ValueError(f"{sid}: en must be a non-empty list")
+    for e in en:
+        _check_clean_str(e, sid, "en")
+    if "family" in p:
+        _check_clean_str(p["family"], sid, "family")
+    if "wikidata" in p:
+        if not isinstance(p["wikidata"], str) or not re.fullmatch(r"Q[1-9]\d*", p["wikidata"]):
+            raise ValueError(f"{sid}: invalid wikidata QID {p['wikidata']!r}")
+    if "inat_id" in p:
+        if not isinstance(p["inat_id"], int) or isinstance(p["inat_id"], bool) or p["inat_id"] <= 0:
+            raise ValueError(f"{sid}: invalid inat_id {p['inat_id']!r}")
+    if "aliases" in p:
+        if not isinstance(p["aliases"], list):
+            raise ValueError(f"{sid}: aliases must be a list")
+        for a in p["aliases"]:
+            _check_clean_str(a, sid, "aliases", max_len=60)
+            if len(a) < 2:
+                raise ValueError(f"{sid}: alias too short: {a!r}")
 
 
 def main():
@@ -172,11 +235,15 @@ def main():
     keep = {p["id"]: p for p in existing}
 
     for s in extra:
-        assert ID_RE.match(s["id"]), s["id"]
-        assert s["id"] not in keep, f"id clash with existing species: {s['id']}"
-        assert s["group"] in groups, s
+        if not ID_RE.fullmatch(str(s.get("id", ""))):
+            raise ValueError(f"invalid species id in catalog_source.json: {s.get('id')!r}")
+        if s["id"] in keep:
+            raise ValueError(f"id clash with existing species: {s['id']}")
+        if s.get("group") not in groups:
+            raise ValueError(f"unknown group for {s['id']}: {s.get('group')!r}")
     ids = [s["id"] for s in extra]
-    assert len(ids) == len(set(ids)), "duplicate ids in catalog_source.json"
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate ids in catalog_source.json")
 
     taxon = lambda p: p.get("inat_name") or p.get("inat") or p["latin"]
     wd = wikidata(sorted({taxon(p) for p in existing} | {taxon(s) for s in extra}), refresh)
@@ -187,7 +254,9 @@ def main():
         if not qid:
             missing.append(f"{p['id']} ({name})"); return p
         p["wikidata"] = qid
-        if it["family"]: p["family"] = it["family"]
+        if it["family"]:
+            fam = sanitize_text(it["family"])
+            if fam: p["family"] = fam
         if it["inat"]: p["inat_id"] = int(it["inat"])
         p["aliases"] = clean_names(([it["label"]] if it["label"] else []) + it["aliases"], [p["de"], p["latin"]])
         return p
@@ -197,10 +266,14 @@ def main():
     for s in extra:
         g = groups[s["group"]]
         p = {
-            "id": s["id"], "de": s["de"], "latin": s["latin"], "en": s["en"],
+            "id": s["id"],
+            "de": sanitize_text(s["de"]),
+            "latin": sanitize_text(s["latin"]),
+            "en": [sanitize_text(e) for e in s["en"] if sanitize_text(e)],
             "summer": s.get("summer", g["summer"]), "winter": s.get("winter", g["winter"]),
-            "light": s.get("light", g["light"]), "tip": s.get("tip", g["tip"]),
-            "inat": taxon(s), "group": s["group"],
+            "light": sanitize_text(s.get("light", g["light"])),
+            "tip": sanitize_text(s.get("tip", g["tip"])),
+            "inat": sanitize_text(taxon(s)), "group": s["group"],
         }
         p = enrich(p, taxon(s))
         qid, it = best_item(wd.get(taxon(s)))
@@ -209,8 +282,20 @@ def main():
         out.append(p)
 
     for p in out:
-        assert 1 <= p["summer"] <= 90 and 1 <= p["winter"] <= 90, p["id"]
-    OUT.write_text("[\n" + ",\n".join("  " + json.dumps(p, ensure_ascii=False) for p in out) + "\n]\n")
+        validate_species(p, valid_groups=groups)
+    text = "[\n" + ",\n".join("  " + json.dumps(p, ensure_ascii=False) for p in out) + "\n]\n"
+    fd, tmp = tempfile.mkstemp(dir=OUT.parent, prefix=".plants.json.tmp_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, OUT)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     print(f"wrote {OUT}: {len(out)} species ({len(extra)} new)")
     if missing:
         print("no Wikidata match:", ", ".join(missing))
