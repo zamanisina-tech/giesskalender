@@ -30,21 +30,24 @@ function db() {
   return dbp;
 }
 
-async function tx(store, mode, fn) {
-  const d = await db();
-  return new Promise((resolve, reject) => {
-    const t = d.transaction(store, mode);
+function txStores(stores, mode, fn) {
+  return db().then((d) => new Promise((resolve, reject) => {
+    const t = d.transaction(stores, mode);
     let request;
     let error;
     t.oncomplete = () => resolve(request?.result);
     t.onabort = () => reject(error || t.error || new Error('Datenbanktransaktion abgebrochen'));
     try {
-      request = fn(t.objectStore(store));
+      request = fn(t);
     } catch (e) {
       error = e;
       t.abort();
     }
-  });
+  }));
+}
+
+async function tx(store, mode, fn) {
+  return txStores(store, mode, (t) => fn(t.objectStore(store)));
 }
 
 // Photos are stored as {type, bytes: ArrayBuffer}: Safari cannot store Blobs in IndexedDB in
@@ -291,6 +294,56 @@ async function waitCrossTabLease() {
   }
 }
 
+async function tryAcquireLease(id) {
+  let acquired = false;
+  await tx('kv', 'readwrite', (s) => {
+    const get = s.get(IMPORT_LEASE_KEY);
+    get.onsuccess = () => {
+      const cur = get.result;
+      const now = Date.now();
+      if (!cur || typeof cur.ts !== 'number' || now - cur.ts >= IMPORT_LEASE_TTL) {
+        s.put({ id, ts: now }, IMPORT_LEASE_KEY);
+        acquired = true;
+      }
+    };
+    return get;
+  });
+  return acquired;
+}
+
+async function acquireCrossTabLease(id) {
+  const deadline = Date.now() + IMPORT_LEASE_TTL * 2;
+  while (Date.now() < deadline) {
+    if (await tryAcquireLease(id)) return true;
+    await waitForLeaseRelease();
+  }
+  return tryAcquireLease(id);
+}
+
+async function renewCrossTabLease(id) {
+  await tx('kv', 'readwrite', (s) => {
+    const get = s.get(IMPORT_LEASE_KEY);
+    get.onsuccess = () => {
+      const cur = get.result;
+      const now = Date.now();
+      if (cur && cur.id === id && typeof cur.ts === 'number' && now - cur.ts < IMPORT_LEASE_TTL) {
+        s.put({ id, ts: now }, IMPORT_LEASE_KEY);
+      }
+    };
+    return get;
+  }).catch(() => {});
+}
+
+async function releaseCrossTabLease(id) {
+  await tx('kv', 'readwrite', (s) => {
+    const get = s.get(IMPORT_LEASE_KEY);
+    get.onsuccess = () => {
+      if (get.result?.id === id) s.delete(IMPORT_LEASE_KEY);
+    };
+    return get;
+  }).catch(() => {});
+}
+
 function broadcastLeaseDone() {
   if (typeof BroadcastChannel !== 'function') return;
   try {
@@ -313,14 +366,14 @@ export function importBackup(text, knownSpecies) {
   activeImports++;
   const run = async () => {
     if (navigator.locks) return navigator.locks.request(IMPORT_LOCK, () => importBackupOnce(text, knownSpecies));
-    await waitCrossTabLease();
     const id = newUid();
-    await setKV(IMPORT_LEASE_KEY, { id, ts: Date.now() }).catch(() => {});
+    if (!(await acquireCrossTabLease(id))) throw new Error('Anderer Import läuft noch – bitte erneut versuchen');
+    const heartbeat = setInterval(() => { renewCrossTabLease(id); }, Math.floor(IMPORT_LEASE_TTL / 3));
     try {
-      return await importBackupOnce(text, knownSpecies);
+      return await importBackupOnce(text, knownSpecies, id);
     } finally {
-      const cur = await getKV(IMPORT_LEASE_KEY).catch(() => null);
-      if (cur && cur.id === id) await tx('kv', 'readwrite', (s) => s.delete(IMPORT_LEASE_KEY)).catch(() => {});
+      clearInterval(heartbeat);
+      await releaseCrossTabLease(id);
       broadcastLeaseDone();
     }
   };
@@ -331,7 +384,7 @@ export function importBackup(text, knownSpecies) {
 
 const OPTIONAL_V1_FIELDS = ['room', 'notes', 'snoozeUntil', 'fertilizeInterval', 'lastFertilized'];
 
-async function importBackupOnce(text, knownSpecies) {
+async function importBackupOnce(text, knownSpecies, leaseId = null) {
   if (typeof text !== 'string' || text.length > 60e6) throw new Error('Datei zu groß');
   let data;
   try { data = JSON.parse(text); } catch { throw new Error('Keine gültige Backup-Datei'); }
@@ -363,7 +416,7 @@ async function importBackupOnce(text, knownSpecies) {
     const { photo } = data.plants[i];
     if (photo != null) valid[i].photo = await decodePhoto(photo);
   }
-  if (valid.length) await tx('plants', 'readwrite', (s) => {
+  const writePlants = (s) => {
     for (let i = 0; i < valid.length; i++) {
       const p = valid[i];
       if (full) {
@@ -391,6 +444,33 @@ async function importBackupOnce(text, knownSpecies) {
         s.put(merged);
       };
     }
-  });
+  };
+  if (valid.length) {
+    if (leaseId) {
+      let leaseLost = null;
+      try {
+        await txStores(['kv', 'plants'], 'readwrite', (t) => {
+          const kv = t.objectStore('kv');
+          const plants = t.objectStore('plants');
+          const check = kv.get(IMPORT_LEASE_KEY);
+          check.onsuccess = () => {
+            const cur = check.result;
+            const now = Date.now();
+            if (!cur || cur.id !== leaseId || typeof cur.ts !== 'number' || now - cur.ts >= IMPORT_LEASE_TTL) {
+              leaseLost = new Error('Import unterbrochen – bitte erneut versuchen');
+              t.abort();
+              return;
+            }
+            writePlants(plants);
+          };
+          return check;
+        });
+      } catch (e) {
+        throw leaseLost || e;
+      }
+    } else {
+      await tx('plants', 'readwrite', writePlants);
+    }
+  }
   return valid.length;
 }

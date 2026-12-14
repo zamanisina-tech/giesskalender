@@ -176,16 +176,17 @@ async function waterOnce(uid) {
   const day = today();
   let prevLast = null;
   let prevSnooze = null;
-  let nextHistory = null;
+  let prevHistory = null;
   const p = await store.updatePlant(uid, (d) => {
     prevLast = d.lastWatered;
     prevSnooze = d.snoozeUntil ?? null;
+    prevHistory = [...d.history];
     d.lastWatered = day;
     d.snoozeUntil = null;
     d.history.push(day);
-    nextHistory = [...d.history];
   });
   if (!p) return go(view); // deleted meanwhile
+  const nextHistory = [...p.history]; // persisted (capped at 100 entries)
   await store.setKV('calendarStale', true);
   toast(`${p.name} gegossen ✓`, {
     label: 'Rückgängig',
@@ -195,7 +196,7 @@ async function waterOnce(uid) {
         if (d.lastWatered !== day ||
             d.history.length !== nextHistory.length ||
             !d.history.every((x, i) => x === nextHistory[i])) return false;
-        d.history.pop();
+        d.history = prevHistory;
         d.lastWatered = prevLast;
         if ((d.snoozeUntil ?? null) === null) d.snoozeUntil = prevSnooze;
       });
@@ -612,11 +613,23 @@ async function renderDetail(uid, g) {
   const $interval = h('input', { type: 'number', min: 1, max: 90, value: origInterval, 'data-testid': 'detail-interval' });
   const $name = h('input', { type: 'text', maxlength: 60, value: p.name, 'data-testid': 'detail-name' });
   const $room = h('input', { type: 'text', maxlength: 40, list: 'detail-room-suggestions', value: p.room || '', 'data-testid': 'detail-room', autocomplete: 'off', placeholder: 'z. B. Wohnzimmer, Küche' });
-  const $last = h('input', { type: 'date', value: p.lastWatered, max: today(), 'data-testid': 'detail-last-watered' });
+  const $last = h('input', {
+    type: 'date',
+    value: p.lastWatered,
+    max: p.lastWatered > today() ? null : today(),
+    'data-testid': 'detail-last-watered',
+  });
+  $last.addEventListener('input', () => { $last.max = today(); });
   const $notes = h('textarea', { rows: 3, maxlength: 500, 'data-testid': 'detail-notes', placeholder: 'z. B. nur von unten gießen, keine direkte Sonne' }, p.notes || '');
   $notes.value = p.notes || '';
   const $fertInterval = h('input', { type: 'number', min: 7, max: 180, inputmode: 'numeric', value: p.fertilizeInterval ?? '', 'data-testid': 'detail-fertilize-interval', placeholder: 'optional, z. B. 28' });
-  const $lastFert = h('input', { type: 'date', value: p.lastFertilized || '', max: today(), 'data-testid': 'detail-last-fertilized' });
+  const $lastFert = h('input', {
+    type: 'date',
+    value: p.lastFertilized || '',
+    max: p.lastFertilized && p.lastFertilized > today() ? null : today(),
+    'data-testid': 'detail-last-fertilized',
+  });
+  $lastFert.addEventListener('input', () => { $lastFert.max = today(); });
   // species can be corrected later (e.g. when the photo recognition was wrong)
   const $species = h('select', { 'data-testid': 'detail-species' },
     h('option', { value: '' }, 'Unbekannte Art'),
