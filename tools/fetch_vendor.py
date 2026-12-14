@@ -13,7 +13,9 @@ so a compromised "latest" tag upstream cannot change what we ship.
 import hashlib
 import json
 import pathlib
+import shutil
 import sys
+import tempfile
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -49,37 +51,44 @@ def sha256(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+def download(url: str, dest: pathlib.Path, expected, relock: bool) -> str:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "plant-app-vendor-fetch"})
+    with tempfile.TemporaryDirectory(dir=dest.parent) as staging:
+        tmp = pathlib.Path(staging) / dest.name
+        with urllib.request.urlopen(req, timeout=120) as response, tmp.open("wb") as f:
+            shutil.copyfileobj(response, f)
+        digest = sha256(tmp)
+        if relock or digest == expected:
+            tmp.replace(dest)
+        return digest
+
+
 def main() -> int:
     relock = "--relock" in sys.argv
     lock = json.loads(LOCK.read_text()) if LOCK.exists() else {}
     if not lock and not relock:
         print("vendor.lock.json missing – run with --relock once (maintainer).", file=sys.stderr)
         return 1
-    new_lock = {}
-    ok = True
     runtime_only = "--runtime" in sys.argv
+    new_lock = dict(lock) if runtime_only else {}
+    ok = True
     for url, rel in ASSETS:
         if runtime_only and not rel.startswith("app/"):
             continue
         dest = ROOT / rel
-        if not dest.exists():
-            dest.parent.mkdir(parents=True, exist_ok=True)
+        expected = lock.get(rel)
+        if dest.exists():
+            digest = sha256(dest)
+            if not relock and digest != expected:
+                dest.unlink()
+        else:
             print(f"download {url}")
-            tmp = dest.with_suffix(dest.suffix + ".part")
-            req = urllib.request.Request(url, headers={"User-Agent": "plant-app-vendor-fetch"})
-            with urllib.request.urlopen(req, timeout=120) as r, tmp.open("wb") as f:
-                while True:
-                    chunk = r.read(1 << 20)
-                    if not chunk:
-                        break
-                    f.write(chunk)
-            tmp.rename(dest)
-        digest = sha256(dest)
+            digest = download(url, dest, expected, relock)
         new_lock[rel] = digest
         if not relock:
-            if lock.get(rel) != digest:
-                print(f"HASH MISMATCH {rel}: {digest} != {lock.get(rel)}", file=sys.stderr)
-                dest.unlink()
+            if expected != digest:
+                print(f"HASH MISMATCH {rel}: {digest} != {expected}", file=sys.stderr)
                 ok = False
             else:
                 print(f"ok {rel}")
