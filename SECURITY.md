@@ -91,4 +91,7 @@ Aus dem vorherigen Review behoben:
 
 Offen (niedrig): Dekodierung extrem großer Benutzer-Uploads passiert im Browser vor der Auflösungsprüfung
 (Backup-v2-JPEGs werden dagegen schon vor dem Dekodieren über den JPEG-Header auf ≤ 4096 px / 4 MP begrenzt).
+In Browsern ohne Web-Locks-API (`navigator.locks`, iOS/Safari unterstützt sie ab 15.4) prüft der
+Cross-Tab-Lease-Fallback für normale Schreibzugriffe außerhalb der Schreibtransaktion und bricht das
+Warten nach 30 s ab.
 Die Startdatenbank mit Fotos der Wohnung liegt bewusst nicht im (öffentlichen) Repository.
