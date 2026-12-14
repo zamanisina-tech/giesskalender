@@ -59,16 +59,19 @@ function go(next) {
   render().catch((e) => { console.error(e); toast('Fehler: ' + e.message); });
 }
 
+let renderGen = 0;
+
 async function render() {
+  const g = ++renderGen;
   releaseUrls();
-  if (view.name === 'list') return renderList();
-  if (view.name === 'add') return renderAdd();
-  if (view.name === 'detail') return renderDetail(view.uid);
-  if (view.name === 'settings') return renderSettings();
+  if (view.name === 'list') return renderList(g);
+  if (view.name === 'add') return renderAdd(g);
+  if (view.name === 'detail') return renderDetail(view.uid, g);
+  if (view.name === 'settings') return renderSettings(g);
 }
 
 // ---------- list ----------
-async function renderList() {
+async function renderList(g) {
   const plants = await store.listPlants();
   const now = new Date();
   const rows = plants
@@ -79,6 +82,7 @@ async function renderList() {
 
   const summaryClass = plants.length === 0 ? 'summary empty' : due.length === 0 ? 'summary ok' : 'summary due';
 
+  if (g !== renderGen) return; // a newer view was opened meanwhile
   $main.replaceChildren(
     h('header', { class: 'top' },
       h('h1', {}, 'Meine Pflanzen'),
@@ -110,7 +114,14 @@ async function renderList() {
   );
 }
 
+const watering = new Set();
 async function water(uid) {
+  if (watering.has(uid)) return; // ignore double taps while the first one is being saved
+  watering.add(uid);
+  try { await waterOnce(uid); } finally { watering.delete(uid); }
+}
+
+async function waterOnce(uid) {
   const p = await store.getPlant(uid);
   const prev = { lastWatered: p.lastWatered, history: [...p.history] };
   p.lastWatered = today();
@@ -167,8 +178,8 @@ export function stripJpegMetadata(b) {
   return res;
 }
 
-async function renderAdd() {
-  const state = { photo: null, embedding: null, speciesId: null, suggestions: [] };
+async function renderAdd(g) {
+  const state = { photo: null, embedding: null, speciesId: null, suggestions: [], selection: 0 };
   const $preview = h('div', { class: 'preview' },
     h('label', { for: 'photo', class: 'ph big photo-drop' },
       h('span', { class: 'photo-drop-icon', 'aria-hidden': 'true' }, '📷'),
@@ -206,9 +217,15 @@ async function renderAdd() {
   $file.addEventListener('change', async () => {
     const file = $file.files[0];
     if (!file) return;
+    // Each selection gets an id; results of an older selection are discarded (no mixed photo/species/embedding).
+    const sel = ++state.selection;
+    state.photo = null; state.embedding = null; state.suggestions = [];
+    let photo;
     try {
-      state.photo = await normalizePhoto(file);
-    } catch (e) { $status.classList.remove('loading'); $status.textContent = e.message; return; }
+      photo = await normalizePhoto(file);
+    } catch (e) { if (sel !== state.selection) return; $status.classList.remove('loading'); $status.textContent = e.message; return; }
+    if (sel !== state.selection) return;
+    state.photo = photo;
     $preview.replaceChildren(h('img', { src: blobUrl(state.photo), alt: 'Foto der Pflanze' }));
     $photoBtn.textContent = '📷 Anderes Foto wählen';
     $status.classList.add('loading');
@@ -217,8 +234,10 @@ async function renderAdd() {
     try {
       const { classify, embedImage } = await import('./classifier.js');
       const refs = (await store.listPlants()).filter((p) => p.embedding && p.speciesId).map((p) => ({ id: p.speciesId, vec: p.embedding }));
-      state.embedding = await embedImage(state.photo);
-      const ranked = await classify(state.photo, refs, state.embedding);
+      const embedding = await embedImage(photo);
+      const ranked = await classify(photo, refs, embedding);
+      if (sel !== state.selection) return; // a newer photo was chosen meanwhile
+      state.embedding = embedding;
       state.suggestions = ranked.slice(0, 3);
       $status.classList.remove('loading');
       $status.textContent = state.suggestions[0].score < 0.25
@@ -233,6 +252,7 @@ async function renderAdd() {
       pick(state.suggestions[0].id);
     } catch (e) {
       console.error(e);
+      if (sel !== state.selection) return;
       $status.classList.remove('loading');
       $status.textContent = 'Automatische Erkennung nicht möglich – bitte die Art manuell wählen.';
     }
@@ -262,6 +282,7 @@ async function renderAdd() {
     } catch (e) { toast(e.message); }
   };
 
+  if (g !== renderGen) return; // a newer view was opened meanwhile
   $main.replaceChildren(
     h('header', { class: 'top' },
       h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
@@ -281,7 +302,7 @@ async function renderAdd() {
 }
 
 // ---------- detail ----------
-async function renderDetail(uid) {
+async function renderDetail(uid, g) {
   const p = await store.getPlant(uid);
   if (!p) return go({ name: 'list' });
   const sp = speciesById.get(p.speciesId);
@@ -312,6 +333,7 @@ async function renderDetail(uid) {
     toast('Gelöscht');
     go({ name: 'list' });
   };
+  if (g !== renderGen) return; // a newer view was opened meanwhile
   $main.replaceChildren(
     h('header', { class: 'top' },
       h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
@@ -333,7 +355,7 @@ async function renderDetail(uid) {
 }
 
 // ---------- settings ----------
-async function renderSettings() {
+async function renderSettings(g) {
   const time = await store.getKV('reminderTime', '09:00');
   const $time = h('input', { type: 'time', value: time, 'data-testid': 'reminder-time', onchange: async () => { await store.setKV('reminderTime', $time.value || '09:00'); await store.setKV('calendarStale', true); } });
   const notif = notificationState();
@@ -349,6 +371,7 @@ async function renderSettings() {
       go({ name: 'list' });
     } catch (e) { toast(e.message); }
   });
+  if (g !== renderGen) return; // a newer view was opened meanwhile
   $main.replaceChildren(
     h('header', { class: 'top' },
       h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),

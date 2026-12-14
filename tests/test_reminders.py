@@ -139,3 +139,24 @@ def test_failed_notification_is_retried(page, server, chromium_only):
     page.evaluate("() => window.__app.checkDue()")
     wait_js(page, "() => window.__notifications.length >= 1")
 
+
+
+def test_photo_switch_during_recognition_keeps_photo_and_embedding_consistent(page, server):
+    """Regression (Codex review, high): an older selection's result must not be saved with a newer photo."""
+    from conftest import FIXTURES
+    page.goto(server + "/app/")
+    page.get_by_test_id("add-plant").click()
+    page.get_by_test_id("photo-input").set_input_files(str(FIXTURES / "IMG_8879.jpg"))  # A: aloe
+    page.get_by_test_id("photo-input").set_input_files(str(FIXTURES / "IMG_8867.jpg"))  # B: pilea, right away
+    expect(page.get_by_test_id("suggestion").first).to_be_visible(timeout=240_000)
+    page.get_by_test_id("save").click()
+    expect(page.get_by_test_id("plant-list")).to_be_visible()
+    cos = page.evaluate("""async () => {
+        const [p] = await window.__app.store.listPlants();
+        if (!p.embedding) return 1;
+        const c = await import('/app/js/classifier.js');
+        const e = await c.embedImage(p.photo);
+        return e.reduce((s, x, i) => s + x * p.embedding[i], 0);
+    }""")
+    assert cos > 0.99
+    expect(page.get_by_test_id("suggestion")).to_have_count(0)

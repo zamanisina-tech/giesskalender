@@ -46,3 +46,19 @@ sie einen API-Key im Browser und das Hochladen privater Wohnungsfotos erfordert 
   keine Bilder werden ausgeliefert; für private, nicht-kommerzielle Nutzung vorgesehen.
 - Falsche Arterkennung ist kein Sicherheits-, aber ein Pflegerisiko → Vorschläge müssen bestätigt werden,
   Intervall ist jederzeit editierbar. Keine Giftigkeitsaussagen in der App.
+
+## Nachtrag: Code-Review durch Codex (14.12.2026)
+
+Behoben (mit Regressionstests): nicht-atomarer Backup-Import mit Verlust von Fotos/Embeddings (hoch),
+IndexedDB-Fehlerbehandlung und Wiederholbarkeit, strengere Import-Validierung (echte Kalenderdaten,
+Typen, doppelte IDs), doppelte Kalender-UIDs nach Restore, Datums-/DST-Randfälle, Dev-Server-Allowlist
+für HEAD und kanonische Pfade, Vendor-Downloads erst nach Hash-Prüfung veröffentlicht,
+Foto-Wechsel während der Erkennung (hoch), veraltete Ansichten überschreiben neue nicht mehr,
+Mehrfach-Mitteilungen über Tabs (Web Lock), Mitteilung wird erst nach erfolgreicher Anzeige vermerkt,
+Service-Worker-Caches nach Scope und Asset-Version getrennt, HTML-Fallback nur für Navigationen,
+Klick auf Mitteilung fokussiert nur die eigene App, Prototyp-Download wird nach Fehler erneut versucht.
+
+Offen (mittel): Gießen/Rückgängig/Bearbeiten/Löschen lesen und schreiben in getrennten Schritten;
+bei gleichzeitigen Aktionen auf derselben Pflanze kann die ältere gewinnen (Doppeltipp auf „Gegossen“
+ist abgefangen). Nicht verifiziert: Import und Aktualisieren der Kalenderserien in Apple Kalender
+auf einem echten iPhone.
