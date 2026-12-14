@@ -37,16 +37,25 @@ export function parseDate(s) {
   if (s instanceof Date) return startOfDay(s);
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s));
   if (!m) return startOfDay(new Date(s));
-  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  const date = new Date(0);
+  date.setFullYear(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return startOfDay(date);
 }
 
 export function nextDue(plant, species) {
   const last = parseDate(plant.lastWatered);
-  return addDays(last, intervalFor(plant, species, last));
+  return startOfDay(addDays(last, intervalFor(plant, species, last)));
+}
+
+function calendarDay(value) {
+  const date = new Date(value);
+  const utc = new Date(0);
+  utc.setUTCFullYear(date.getFullYear(), date.getMonth(), date.getDate());
+  return utc.getTime() / DAY_MS;
 }
 
 export function daysUntil(date, now = new Date()) {
-  return Math.round((startOfDay(date) - startOfDay(now)) / DAY_MS);
+  return calendarDay(date) - calendarDay(now);
 }
 
 export function status(plant, species, now = new Date()) {
@@ -65,9 +74,9 @@ export function upcoming(plant, species, now = new Date(), horizonDays = 365) {
   const today = startOfDay(now);
   let d = nextDue(plant, species);
   if (d < today) d = today;
-  const end = addDays(today, horizonDays);
+  const end = calendarDay(today) + horizonDays;
   const out = [];
-  while (d <= end && out.length < 400) {
+  while (calendarDay(d) <= end && out.length < 400) {
     out.push(d);
     d = addDays(d, intervalFor(plant, species, d));
   }
@@ -81,9 +90,9 @@ export function runs(dates) {
   while (i < dates.length) {
     const start = dates[i];
     if (i + 1 >= dates.length) { out.push({ start, interval: 1, count: 1 }); break; }
-    const gap = Math.round((dates[i + 1] - start) / DAY_MS);
+    const gap = daysUntil(dates[i + 1], start);
     let count = 2;
-    while (i + count < dates.length && Math.round((dates[i + count] - dates[i + count - 1]) / DAY_MS) === gap) count++;
+    while (i + count < dates.length && daysUntil(dates[i + count], dates[i + count - 1]) === gap) count++;
     out.push({ start, interval: gap, count });
     i += count;
   }
@@ -95,7 +104,7 @@ export function runs(dates) {
 /** Escape TEXT values – prevents property injection via plant names (\n, ;, ,). */
 export function icsEscape(s) {
   return String(s)
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
     .replace(/\\/g, '\\\\')
     .replace(/\r\n|\r|\n/g, '\\n')
     .replace(/;/g, '\\;')
@@ -120,7 +129,7 @@ export function icsFold(line) {
 }
 
 const pad = (n, w = 2) => String(n).padStart(w, '0');
-const icsLocal = (d, hh, mm) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}T${pad(hh)}${pad(mm)}00`;
+const icsLocal = (d, hh, mm) => `${pad(d.getFullYear(), 4)}${pad(d.getMonth() + 1)}${pad(d.getDate())}T${pad(hh)}${pad(mm)}00`;
 const icsUtc = (d) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
 
 const MAX_RUNS = 4; // per plant; unused slots are emitted as CANCELLED so re-imports clean up
@@ -135,6 +144,7 @@ export function buildICS(entries, { hour = 9, minute = 0, now = new Date(), remo
   const stamp = icsUtc(now);
   const seq = Math.floor(now.getTime() / 1000) % 2147483647;
   const uidSafe = (s) => String(s).replace(/[^A-Za-z0-9-]/g, '');
+  const current = new Set(entries.map(({ plant }) => uidSafe(plant.uid)));
   const cancelled = (uid) => {
     L.push('BEGIN:VEVENT', `UID:${uid}`, `DTSTAMP:${stamp}`, `SEQUENCE:${seq}`, 'STATUS:CANCELLED',
       `DTSTART:${icsLocal(startOfDay(now), hour, minute)}`, 'SUMMARY:Gießen (entfernt)', 'END:VEVENT');
@@ -159,7 +169,10 @@ export function buildICS(entries, { hour = 9, minute = 0, now = new Date(), remo
     });
     for (let i = r.length; i < MAX_RUNS; i++) cancelled(`${base}-${i}@pflanzen-giesskalender`);
   }
-  for (const uid of removedUids) for (let i = 0; i < MAX_RUNS; i++) cancelled(`${uidSafe(uid)}-${i}@pflanzen-giesskalender`);
+  for (const base of new Set(removedUids.map(uidSafe))) {
+    if (current.has(base)) continue;
+    for (let i = 0; i < MAX_RUNS; i++) cancelled(`${base}-${i}@pflanzen-giesskalender`);
+  }
   L.push('END:VCALENDAR');
   return L.join('\r\n') + '\r\n';
 }
