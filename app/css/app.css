@@ -59,3 +59,8 @@ input, select { font: inherit; color: var(--text); background: var(--surface); b
 .toast[hidden] { display: none; }
 .link { background: none; border: 0; color: inherit; text-decoration: underline; font-weight: 600; }
 .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+
+/* reminders banner (reminders.js) */
+.banner { display: flex; gap: 10px; align-items: center; justify-content: space-between; background: var(--surface);
+  border: 1px solid var(--brand); border-radius: 12px; padding: 10px 12px; margin: 0 0 12px; font-size: .95rem; }
+.btn.small { margin: 0; padding: 8px 12px; min-height: 40px; flex: none; }

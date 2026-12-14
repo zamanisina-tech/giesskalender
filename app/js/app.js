@@ -1,6 +1,8 @@
 import * as store from './store.js';
 import * as schedule from './schedule.js';
-import { status, nextDue, intervalFor, isWinter, buildICS, parseDate } from './schedule.js';
+import { status, nextDue, intervalFor, isWinter, parseDate } from './schedule.js';
+import * as reminders from './reminders.js';
+import { checkDue, updateBadge, exportCalendar, calendarBanner, requestNotifications, sendTestNotification, notificationState } from './reminders.js';
 
 const $main = document.getElementById('main');
 const $toast = document.getElementById('toast');
@@ -82,6 +84,7 @@ async function renderList() {
     h('p', { class: 'summary', 'data-testid': 'summary' },
       plants.length === 0 ? 'Noch keine Pflanzen – füge deine erste hinzu.'
         : due.length === 0 ? 'Alles gegossen 🌿' : `Heute zu gießen: ${due.length}`),
+    await calendarBanner(h),
     h('ul', { class: 'cards', 'data-testid': 'plant-list' }, rows.map(({ p, s }) => {
       const sp = speciesById.get(p.speciesId);
       return h('li', { class: `card ${s.level}`, 'data-testid': 'plant-card', 'data-uid': p.uid },
@@ -308,7 +311,7 @@ async function renderDetail(uid) {
 async function renderSettings() {
   const time = await store.getKV('reminderTime', '09:00');
   const $time = h('input', { type: 'time', value: time, 'data-testid': 'reminder-time', onchange: async () => { await store.setKV('reminderTime', $time.value || '09:00'); await store.setKV('calendarStale', true); } });
-  const notif = 'Notification' in window ? Notification.permission : 'unsupported';
+  const notif = notificationState();
   const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
   const $import = h('input', { type: 'file', accept: 'application/json,.json', class: 'visually-hidden', id: 'import', 'data-testid': 'import-input' });
   $import.addEventListener('change', async () => {
@@ -336,7 +339,8 @@ async function renderSettings() {
         ? 'Beim Öffnen der App gibt es eine Mitteilung und ein Badge am App-Symbol, wenn Pflanzen fällig sind.'
         : 'Tipp: Füge die App über „Teilen → Zum Home-Bildschirm“ hinzu, damit Mitteilungen und das App-Badge funktionieren.'),
       h('p', { class: 'hint', 'data-testid': 'notif-state' }, `Status: ${{ granted: 'erlaubt', denied: 'abgelehnt', default: 'noch nicht gefragt', unsupported: 'nicht verfügbar' }[notif]}`),
-      notif === 'default' ? h('button', { class: 'btn', 'data-testid': 'enable-notifications', onclick: enableNotifications }, 'Mitteilungen erlauben') : null),
+      notif === 'default' ? h('button', { class: 'btn', 'data-testid': 'enable-notifications', onclick: async () => { await requestNotifications(); go({ name: 'settings' }); } }, 'Mitteilungen erlauben') : null,
+      notif === 'granted' ? h('button', { class: 'btn', 'data-testid': 'test-notification', onclick: sendTestNotification }, 'Test-Mitteilung senden') : null),
     h('section', { class: 'panel' },
       h('h2', {}, '💾 Sicherung'),
       h('p', {}, 'Alle Daten bleiben ausschließlich auf diesem Gerät. Fotos werden nie hochgeladen.'),
@@ -352,51 +356,6 @@ function download(blob, filename) {
   a.remove();
 }
 
-async function exportCalendar() {
-  const [hh, mm] = String(await store.getKV('reminderTime', '09:00')).split(':').map(Number);
-  const plants = await store.listPlants();
-  if (!plants.length) return toast('Noch keine Pflanzen angelegt');
-  const ics = buildICS(plants.map((p) => ({ plant: p, species: speciesById.get(p.speciesId) })), {
-    hour: hh || 0, minute: mm || 0, removedUids: await store.getKV('removedUids', []),
-  });
-  const file = new File([ics], 'pflanzen-giessen.ics', { type: 'text/calendar' });
-  await store.setKV('calendarStale', false);
-  if (navigator.canShare && navigator.canShare({ files: [file] }) && /iPhone|iPad/.test(navigator.userAgent)) {
-    try { await navigator.share({ files: [file], title: 'Pflanzen gießen' }); return; } catch { /* fall back to download */ }
-  }
-  download(file, 'pflanzen-giessen.ics');
-  toast('Kalenderdatei erstellt – öffnen und „Alle hinzufügen“ tippen');
-}
-
-async function enableNotifications() {
-  try {
-    const res = await Notification.requestPermission();
-    if (res === 'granted') await checkDue(true);
-  } finally { go({ name: 'settings' }); }
-}
-
-// ---------- reminders while the app is open ----------
-function updateBadge(n) {
-  if ('setAppBadge' in navigator) (n ? navigator.setAppBadge(n) : navigator.clearAppBadge()).catch(() => {});
-}
-
-async function checkDue(force = false) {
-  const plants = await store.listPlants();
-  const due = plants.filter((p) => status(p, speciesById.get(p.speciesId)).days <= 0);
-  updateBadge(due.length);
-  if (!due.length || !('Notification' in window) || Notification.permission !== 'granted') return due;
-  const key = today();
-  if (!force && (await store.getKV('lastNotified')) === key) return due;
-  await store.setKV('lastNotified', key);
-  // getRegistration() resolves immediately (unlike .ready, which can wait forever without an active SW)
-  const reg = await navigator.serviceWorker?.getRegistration().catch(() => null);
-  const body = due.map((p) => p.name).join(', ');
-  const title = due.length === 1 ? `Zeit, ${due[0].name} zu gießen 💧` : `${due.length} Pflanzen brauchen Wasser 💧`;
-  if (reg?.active) await reg.showNotification(title, { body, tag: "due", icon: "icons/icon-192.png", badge: "icons/icon-192.png" });
-  else new Notification(title, { body });
-  return due;
-}
-
 // ---------- boot ----------
 async function boot() {
   // Clickjacking guard: GitHub Pages cannot send `frame-ancestors`/X-Frame-Options, so refuse to run framed.
@@ -404,6 +363,7 @@ async function boot() {
   const res = await fetch('data/plants.json');
   species = await res.json();
   speciesById = new Map(species.map((s) => [s.id, s]));
+  reminders.initReminders({ speciesById, toast, download });
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js', { scope: './' }).catch((e) => console.warn('SW', e));
   navigator.storage?.persist?.().catch(() => {});
   document.addEventListener('visibilitychange', () => {
@@ -412,7 +372,7 @@ async function boot() {
   setInterval(() => checkDue().catch(() => {}), 30 * 60 * 1000);
   go({ name: 'list' });
   checkDue().catch(() => {});
-  window.__app = { checkDue, store, schedule }; // test hook (no secrets exposed)
+  window.__app = { checkDue, store, schedule, reminders }; // test hook (no secrets exposed)
 }
 
 boot().catch((e) => { $main.textContent = 'App konnte nicht starten: ' + e.message; });

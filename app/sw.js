@@ -1,6 +1,6 @@
 // Service worker: offline app shell + notification clicks. Same-origin only.
-const VERSION = 'v2';
-const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/store.js', 'js/schedule.js', 'js/classifier.js',
+const VERSION = 'v3';
+const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/store.js', 'js/schedule.js', 'js/classifier.js', 'js/reminders.js',
   'data/plants.json', 'data/text-embeddings.json', 'data/prototypes.json', 'manifest.webmanifest',
   'icons/icon-192.png', 'icons/apple-touch-icon.png'];
 const SHELL_CACHE = `shell-${VERSION}`;
@@ -44,6 +44,8 @@ self.addEventListener('notificationclick', (e) => {
   e.waitUntil((async () => {
     const all = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     if (all.length) return all[0].focus();
-    return self.clients.openWindow('./');
+    const url = new URL((e.notification.data && e.notification.data.url) || './', self.registration.scope);
+    if (url.origin !== self.location.origin) return undefined; // only ever open our own app
+    return self.clients.openWindow(url.href);
   })());
 });
