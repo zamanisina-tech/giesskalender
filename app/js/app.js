@@ -12,10 +12,12 @@ const MAX_IMAGE_DIM = 16384;
 const MAX_IMAGE_PIXELS = 100_000_000;
 const DEFAULT_ROOMS = ['Wohnzimmer', 'Küche', 'Schlafzimmer', 'Bad', 'Arbeitszimmer', 'Flur', 'Balkon'];
 
+const NO_ROOM = Symbol('no-room');
+
 let species = [];
 let speciesById = new Map();
 let view = { name: 'list' };
-let activeRoom = null; // null = all, '__none__' = no room, string = room name
+let activeRoom = null; // null = all, NO_ROOM = no room, string = room name
 
 // ---------- tiny safe DOM helper (never uses innerHTML) ----------
 function h(tag, props = {}, ...kids) {
@@ -40,9 +42,10 @@ const slotUrls = new Map();
 function blobUrl(blob, slot = null) {
   const u = URL.createObjectURL(blob);
   if (slot) {
-    const prev = slotUrls.get(slot);
+    const key = `${renderGen}:${slot}`;
+    const prev = slotUrls.get(key);
     if (prev) URL.revokeObjectURL(prev);
-    slotUrls.set(slot, u);
+    slotUrls.set(key, u);
   } else {
     objectUrls.push(u);
   }
@@ -104,11 +107,11 @@ async function renderList(g) {
 
   const rooms = [...new Set(plants.map((p) => p.room).filter(Boolean))].sort((a, b) => a.localeCompare(b, 'de'));
   const hasNoRoom = plants.some((p) => !p.room);
-  if (activeRoom === '__none__' && !hasNoRoom) activeRoom = null;
-  else if (activeRoom && activeRoom !== '__none__' && !rooms.includes(activeRoom)) activeRoom = null;
+  if (activeRoom === NO_ROOM && !hasNoRoom) activeRoom = null;
+  else if (activeRoom && activeRoom !== NO_ROOM && !rooms.includes(activeRoom)) activeRoom = null;
 
   const rows = activeRoom === null ? allRows
-    : activeRoom === '__none__' ? allRows.filter((r) => !r.p.room)
+    : activeRoom === NO_ROOM ? allRows.filter((r) => !r.p.room)
       : allRows.filter((r) => r.p.room === activeRoom);
 
   const summaryClass = plants.length === 0 ? 'summary empty' : due.length === 0 ? 'summary ok' : 'summary due';
@@ -132,7 +135,7 @@ async function renderList(g) {
     rooms.length ? h('div', { class: 'room-filters', role: 'group', 'aria-label': 'Nach Standort filtern', 'data-testid': 'room-filters' },
       h('button', { type: 'button', class: `chip ${activeRoom === null ? 'active' : ''}`, 'aria-pressed': String(activeRoom === null), 'data-testid': 'room-filter', onclick: () => { activeRoom = null; go({ name: 'list' }); } }, `Alle (${plants.length})`),
       ...rooms.map((r) => h('button', { type: 'button', class: `chip ${activeRoom === r ? 'active' : ''}`, 'aria-pressed': String(activeRoom === r), 'data-testid': 'room-filter', onclick: () => { activeRoom = r; go({ name: 'list' }); } }, r)),
-      hasNoRoom ? h('button', { type: 'button', class: `chip ${activeRoom === '__none__' ? 'active' : ''}`, 'aria-pressed': String(activeRoom === '__none__'), 'data-testid': 'room-filter', onclick: () => { activeRoom = '__none__'; go({ name: 'list' }); } }, 'Ohne Standort') : null) : null,
+      hasNoRoom ? h('button', { type: 'button', class: `chip ${activeRoom === NO_ROOM ? 'active' : ''}`, 'aria-pressed': String(activeRoom === NO_ROOM), 'data-testid': 'room-filter', onclick: () => { activeRoom = NO_ROOM; go({ name: 'list' }); } }, 'Ohne Standort') : null) : null,
     ...(plants.length === 0
       ? [h('section', { class: 'empty-state' },
         h('div', { class: 'empty-icon', 'aria-hidden': 'true' }, '🪴'),
@@ -184,12 +187,13 @@ async function waterOnce(uid) {
     label: 'Rückgängig',
     // undo only the watering it belongs to – never overwrite later changes
     fn: async () => {
-      await store.updatePlant(uid, (d) => {
+      const reverted = await store.updatePlant(uid, (d) => {
         if (d.lastWatered !== day || d.history[d.history.length - 1] !== day) return false;
         d.history.pop();
         d.lastWatered = prevLast;
         d.snoozeUntil = prevSnooze;
       });
+      if (reverted) await store.setKV('calendarStale', true);
       go(view);
     },
   });
@@ -197,7 +201,7 @@ async function waterOnce(uid) {
 }
 
 const snoozing = new Set();
-async function snooze(uid, extraDays = 2) {
+async function snooze(uid, extraDays = 2, { onDone } = {}) {
   if (snoozing.has(uid)) return;
   snoozing.add(uid);
   try {
@@ -213,19 +217,22 @@ async function snooze(uid, extraDays = 2) {
     toast(`${p.name} um ${extraDays} Tage verschoben`, {
       label: 'Rückgängig',
       fn: async () => {
-        await store.updatePlant(uid, (d) => {
+        const reverted = await store.updatePlant(uid, (d) => {
           if (d.snoozeUntil !== target) return false;
           d.snoozeUntil = prevSnooze;
         });
-        go(view);
+        if (reverted) await store.setKV('calendarStale', true);
+        if (reverted && onDone && view.name === 'detail' && view.uid === uid) onDone(reverted);
+        else go(view);
       },
     });
-    go(view);
+    if (onDone) onDone(p);
+    else go(view);
   } finally { snoozing.delete(uid); }
 }
 
 const fertilizing = new Set();
-async function fertilize(uid) {
+async function fertilize(uid, { onDone } = {}) {
   if (fertilizing.has(uid)) return;
   fertilizing.add(uid);
   try {
@@ -239,14 +246,16 @@ async function fertilize(uid) {
     toast(`${p.name} gedüngt 🌱`, {
       label: 'Rückgängig',
       fn: async () => {
-        await store.updatePlant(uid, (d) => {
+        const reverted = await store.updatePlant(uid, (d) => {
           if (d.lastFertilized !== day) return false;
           d.lastFertilized = prevFert;
         });
-        go(view);
+        if (reverted && onDone && view.name === 'detail' && view.uid === uid) onDone(reverted);
+        else go(view);
       },
     });
-    go(view);
+    if (onDone) onDone(p);
+    else go(view);
   } finally { fertilizing.delete(uid); }
 }
 
@@ -582,6 +591,13 @@ async function renderDetail(uid, g) {
   const sp = speciesById.get(p.speciesId);
   const s = status(p, sp);
   const f = fertilizeStatus(p);
+  const origName = p.name;
+  const origSpeciesId = p.speciesId || null;
+  const origRoom = p.room || null;
+  const origNotes = p.notes || '';
+  const origLast = p.lastWatered;
+  const origFertInterval = p.fertilizeInterval ?? null;
+  let origLastFert = p.lastFertilized || null;
   const $interval = h('input', { type: 'number', min: 1, max: 90, value: intervalFor(p, sp, new Date()), 'data-testid': 'detail-interval' });
   const $name = h('input', { type: 'text', maxlength: 60, value: p.name, 'data-testid': 'detail-name' });
   const $room = h('input', { type: 'text', maxlength: 40, list: 'detail-room-suggestions', value: p.room || '', 'data-testid': 'detail-room', autocomplete: 'off', placeholder: 'z. B. Wohnzimmer, Küche' });
@@ -617,6 +633,7 @@ async function renderDetail(uid, g) {
       if (!confirm('Zusätzliche Vergleichsfotos dieser Pflanze entfernen? Das Titelbild bleibt erhalten.')) return;
       const cur = await store.updatePlant(uid, (d) => { d.refs = []; });
       if (!cur) return go({ name: 'list' });
+      if (g !== renderGen) return;
       $refInfo.textContent = `Vergleichsfotos: ${store.plantRefs(cur).length}`;
       $clearRefsBtn.hidden = true;
       toast('Zusätzliche Vergleichsfotos entfernt');
@@ -635,19 +652,18 @@ async function renderDetail(uid, g) {
       try {
         const { embedImage } = await import('./classifier.js');
         emb = Array.from(await embedImage(photo));
-      } catch { /* photo still gets updated even if model is unavailable */ }
+      } catch { /* photo still gets updated; old main embedding moves to refs and main vector clears */ }
       const cur = await store.updatePlant(uid, (d) => {
-        if (emb) {
-          if (d.embedding) d.refs = [...d.refs, d.embedding].slice(-store.MAX_REFS);
-          d.embedding = emb;
-        }
+        if (d.embedding) d.refs = [...d.refs, d.embedding].slice(-store.MAX_REFS);
+        d.embedding = emb;
       }, { photo });
       if (!cur) throw new Error('Pflanze wurde gelöscht');
+      if (g !== renderGen) return;
       $heroWrap.replaceChildren(h('img', { class: 'hero', src: blobUrl(cur.photo, 'detail-hero'), alt: '' }));
       $refInfo.textContent = `Vergleichsfotos: ${store.plantRefs(cur).length} – Titelbild aktualisiert ✓`;
       $clearRefsBtn.hidden = !(cur.refs && cur.refs.length);
       toast('Titelbild aktualisiert ✓');
-    } catch (e) { $refInfo.textContent = 'Titelbild konnte nicht gespeichert werden: ' + e.message; }
+    } catch (e) { if (g === renderGen) $refInfo.textContent = 'Titelbild konnte nicht gespeichert werden: ' + e.message; }
     finally { photoBusy = false; $changeFile.value = ''; }
   });
 
@@ -665,12 +681,13 @@ async function renderDetail(uid, g) {
         if (!hadPhoto && !d.embedding) d.embedding = emb; else d.refs = [...d.refs, emb].slice(-store.MAX_REFS);
       }, hadPhoto ? {} : { photo });
       if (!cur) throw new Error('Pflanze wurde gelöscht');
+      if (g !== renderGen) return;
       if (!hadPhoto && cur.photo) {
         $heroWrap.replaceChildren(h('img', { class: 'hero', src: blobUrl(cur.photo, 'detail-hero'), alt: '' }));
       }
       $refInfo.textContent = `Vergleichsfotos: ${store.plantRefs(cur).length} – gespeichert ✓`;
       $clearRefsBtn.hidden = !(cur.refs && cur.refs.length);
-    } catch (e) { $refInfo.textContent = 'Foto konnte nicht gelernt werden: ' + e.message; }
+    } catch (e) { if (g === renderGen) $refInfo.textContent = 'Foto konnte nicht gelernt werden: ' + e.message; }
     finally { photoBusy = false; $refFile.value = ''; }
   });
 
@@ -678,7 +695,9 @@ async function renderDetail(uid, g) {
     let prevHistory = null;
     let prevLast = null;
     let prevSnooze = null;
+    let nextHistory = null;
     let nextLast = null;
+    let nextSnooze = null;
     const updated = await store.updatePlant(uid, (d) => {
       if (d.history[idx] !== dateStr) return false;
       prevHistory = [...d.history];
@@ -690,19 +709,24 @@ async function renderDetail(uid, g) {
         d.lastWatered = d.history[d.history.length - 1];
         d.snoozeUntil = null;
       }
+      nextHistory = [...d.history];
       nextLast = d.lastWatered;
+      nextSnooze = d.snoozeUntil ?? null;
     });
     if (!updated) return go(view);
     await store.setKV('calendarStale', true);
-    toast('Gießeintrag entfernt', {
+    toast(updated.history.length ? 'Gießeintrag entfernt' : 'Verlauf geleert – letztes Gießdatum oben anpassbar', {
       label: 'Rückgängig',
       fn: async () => {
-        await store.updatePlant(uid, (d) => {
-          if (d.history.length !== prevHistory.length - 1 || d.lastWatered !== nextLast) return false;
+        const reverted = await store.updatePlant(uid, (d) => {
+          if (d.history.length !== nextHistory.length ||
+              !d.history.every((x, i) => x === nextHistory[i]) ||
+              d.lastWatered !== nextLast) return false;
           d.history = prevHistory;
           d.lastWatered = prevLast;
-          d.snoozeUntil = prevSnooze;
+          if ((d.snoozeUntil ?? null) === nextSnooze) d.snoozeUntil = prevSnooze;
         });
+        if (reverted) await store.setKV('calendarStale', true);
         go(view);
       },
     });
@@ -712,23 +736,24 @@ async function renderDetail(uid, g) {
   const save = async (ev) => {
     ev.preventDefault();
     const nsp = speciesById.get($species.value) || null;
+    const nextSpeciesId = nsp ? nsp.id : null;
     const iv = Number($interval.value);
     const seasonal = nsp ? (isWinter(new Date()) ? nsp.winter : nsp.summer) : null;
+    const nextRoom = $room.value.trim() || null;
     const fi = $fertInterval.value.trim() ? Number($fertInterval.value) : null;
     const lf = $lastFert.value.trim() || null;
     try {
-      // write only the form fields onto the CURRENT row (photos/references learned meanwhile stay)
+      // write only fields actually changed in this form (concurrent watering/photos/refs stay intact)
       const saved = await store.updatePlant(uid, (d) => {
-        const nextLast = $last.value || d.lastWatered;
-        d.name = $name.value;
-        d.speciesId = nsp ? nsp.id : null;
-        d.room = $room.value.trim() || null;
-        d.notes = $notes.value;
-        d.customInterval = iv === seasonal ? null : iv;
-        d.fertilizeInterval = fi;
-        d.lastFertilized = lf;
-        if (nextLast !== d.lastWatered) {
-          d.lastWatered = nextLast;
+        if ($name.value !== origName) d.name = $name.value;
+        if (nextSpeciesId !== origSpeciesId) d.speciesId = nextSpeciesId;
+        if (nextRoom !== origRoom) d.room = nextRoom;
+        if ($notes.value !== origNotes) d.notes = $notes.value;
+        if (intervalTouched || nextSpeciesId !== origSpeciesId) d.customInterval = iv === seasonal ? null : iv;
+        if (fi !== origFertInterval) d.fertilizeInterval = fi;
+        if (lf !== origLastFert) d.lastFertilized = lf;
+        if ($last.value && $last.value !== origLast) {
+          d.lastWatered = $last.value;
           d.snoozeUntil = null;
         }
       });
@@ -748,10 +773,35 @@ async function renderDetail(uid, g) {
     go({ name: 'list' });
   };
 
+  const $statusLine = h('p', { class: `status-line ${s.level}`, 'data-testid': 'detail-status' }, `${s.label} · nächster Termin ${nextDue(p, sp).toLocaleDateString('de-DE')}`);
+  const $fertLine = f ? h('p', { class: `status-line fert-line ${f.level}`, 'data-testid': 'detail-fert-status' }, `🌱 ${f.label} · nächstes Düngen ${f.due.toLocaleDateString('de-DE')}`) : null;
+  let $snoozeBtn = null;
+  const syncDetailStatus = (cur) => {
+    if (g !== renderGen) return;
+    const csp = speciesById.get(cur.speciesId);
+    const ns = status(cur, csp);
+    $statusLine.className = `status-line ${ns.level}`;
+    $statusLine.textContent = `${ns.label} · nächster Termin ${nextDue(cur, csp).toLocaleDateString('de-DE')}`;
+    if ($snoozeBtn) $snoozeBtn.hidden = ns.days > 0;
+    if ($fertLine) {
+      const nf = fertilizeStatus(cur);
+      if (nf) {
+        $fertLine.className = `status-line fert-line ${nf.level}`;
+        $fertLine.textContent = `🌱 ${nf.label} · nächstes Düngen ${nf.due.toLocaleDateString('de-DE')}`;
+      }
+      if (($lastFert.value.trim() || null) === origLastFert) {
+        $lastFert.value = cur.lastFertilized || '';
+        origLastFert = cur.lastFertilized || null;
+      }
+    }
+  };
+  if (s.days <= 0) {
+    $snoozeBtn = h('button', { type: 'button', class: 'btn', 'data-testid': 'detail-snooze', onclick: () => snooze(p.uid, 2, { onDone: syncDetailStatus }) }, '🕒 Erde noch feucht (+2 Tage)');
+  }
   const historyItems = p.history.map((d, idx) => ({ d, idx })).reverse().slice(0, 15);
   const quickActions = [
-    s.days <= 0 ? h('button', { type: 'button', class: 'btn', 'data-testid': 'detail-snooze', onclick: () => snooze(p.uid) }, '🕒 Erde noch feucht (+2 Tage)') : null,
-    p.fertilizeInterval ? h('button', { type: 'button', class: 'btn', 'data-testid': 'detail-fertilize', onclick: () => fertilize(p.uid) }, '🌱 Heute gedüngt') : null,
+    $snoozeBtn,
+    p.fertilizeInterval ? h('button', { type: 'button', class: 'btn', 'data-testid': 'detail-fertilize', onclick: () => fertilize(p.uid, { onDone: syncDetailStatus }) }, '🌱 Heute gedüngt') : null,
   ].filter(Boolean);
 
   if (g !== renderGen) return; // a newer view was opened meanwhile
@@ -760,8 +810,8 @@ async function renderDetail(uid, g) {
       h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
       h('h1', {}, p.name)),
     $heroWrap,
-    h('p', { class: `status-line ${s.level}`, 'data-testid': 'detail-status' }, `${s.label} · nächster Termin ${nextDue(p, sp).toLocaleDateString('de-DE')}`),
-    ...(f ? [h('p', { class: `status-line fert-line ${f.level}`, 'data-testid': 'detail-fert-status' }, `🌱 ${f.label} · nächstes Düngen ${f.due.toLocaleDateString('de-DE')}`)] : []),
+    $statusLine,
+    ...($fertLine ? [$fertLine] : []),
     ...(quickActions.length ? [h('div', { class: 'btn-row quick-actions' }, ...quickActions)] : []),
     ...(sp ? [h('p', { class: 'care' }, h('strong', {}, `${sp.de} (${sp.latin})`), h('br'), `Licht: ${sp.light}. ${sp.tip}`)] : []),
     h('form', { class: 'form', onsubmit: save },
@@ -900,9 +950,11 @@ async function renderSettings(g) {
     importing = true;
     try {
       if (f.size > 60e6) throw new Error('Datei zu groß');
-      const n = await store.importBackup(await f.text(), new Set(speciesById.keys()), { cleanJpeg: stripJpegMetadata });
-      await store.setKV('calendarStale', true);
-      await store.setKV('lastBackup', today());
+      const n = await store.importBackup(await f.text(), new Set(speciesById.keys()));
+      if (n > 0) {
+        await store.setKV('calendarStale', true);
+        await store.setKV('lastBackup', today());
+      }
       toast(`${n} Pflanzen importiert`);
       go({ name: 'list' });
     } catch (e) { toast(e.message); }

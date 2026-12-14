@@ -57,10 +57,10 @@ export const getPlant = (uid) => tx('plants', 'readonly', (s) => s.get(uid)).the
 export const putPlant = async (p) => {
   const v = validatePlant(p); // throws before the transaction starts
   const row = v.photo ? { ...v, photo: { type: v.photo.type, bytes: await v.photo.arrayBuffer() } } : v;
-  await tx('plants', 'readwrite', (s) => s.put(row));
+  await withPlantWriteLock(() => tx('plants', 'readwrite', (s) => s.put(row)));
   return v;
 };
-export const deletePlant = (uid) => tx('plants', 'readwrite', (s) => s.delete(uid));
+export const deletePlant = (uid) => withPlantWriteLock(() => tx('plants', 'readwrite', (s) => s.delete(uid)));
 
 /**
  * Read-modify-write of ONE plant inside a single readwrite transaction, so concurrent actions
@@ -74,7 +74,7 @@ export async function updatePlant(uid, mutate, { photo } = {}) {
   let saved = null;
   let failure = null;
   try {
-    await tx('plants', 'readwrite', (s) => {
+    await withPlantWriteLock(() => tx('plants', 'readwrite', (s) => {
       const get = s.get(uid);
       get.onsuccess = () => {
         try {
@@ -93,7 +93,7 @@ export async function updatePlant(uid, mutate, { photo } = {}) {
         }
       };
       return get;
-    });
+    }));
   } catch (e) {
     throw failure || e;
   }
@@ -153,12 +153,14 @@ export function validatePlant(p) {
     : '';
   if (p.snoozeUntil != null && !validDate(p.snoozeUntil)) throw new Error('Ungültiges Verschiebedatum');
   const snoozeUntil = p.snoozeUntil ?? null;
-  if (p.fertilizeInterval != null && (typeof p.fertilizeInterval !== 'number' || !Number.isFinite(p.fertilizeInterval))) {
-    throw new Error('Dünge-Intervall muss eine Zahl sein');
+  if (p.fertilizeInterval != null && (typeof p.fertilizeInterval !== 'number' || !Number.isInteger(p.fertilizeInterval))) {
+    throw new Error('Dünge-Intervall muss eine ganze Zahl sein');
   }
-  const fi = p.fertilizeInterval == null ? null : Math.round(p.fertilizeInterval);
+  const fi = p.fertilizeInterval == null ? null : p.fertilizeInterval;
   if (fi !== null && !(fi >= 7 && fi <= 180)) throw new Error('Dünge-Intervall muss zwischen 7 und 180 Tagen liegen');
-  if (p.lastFertilized != null && !validDate(p.lastFertilized)) throw new Error('Ungültiges Düngedatum');
+  if (p.lastFertilized != null && (!validDate(p.lastFertilized) || p.lastFertilized > toISODate(new Date()))) {
+    throw new Error('Ungültiges Düngedatum');
+  }
   const lastFertilized = p.lastFertilized ?? null;
   const history = Array.isArray(p.history) ? p.history.filter(validDate).slice(-100) : [];
   const embedding = validVector(p.embedding);
@@ -251,16 +253,25 @@ function exceedsUtf8Limit(text, limit) {
 
 /** Backup import – treats the file as untrusted input. Serialized to prevent overlapping imports. */
 let importChain = Promise.resolve();
+let activeImports = 0;
+
+function withPlantWriteLock(fn) {
+  const run = () => (navigator.locks ? navigator.locks.request('giesskalender-import', { mode: 'shared' }, fn) : fn());
+  return activeImports > 0 ? importChain.then(run, run) : run();
+}
 
 export function importBackup(text, knownSpecies) {
+  activeImports++;
   const run = () => {
     const work = () => importBackupOnce(text, knownSpecies);
     return navigator.locks ? navigator.locks.request('giesskalender-import', work) : work();
   };
   const next = importChain.then(run, run);
-  importChain = next.catch(() => {});
+  importChain = next.catch(() => {}).finally(() => { activeImports--; });
   return next;
 }
+
+const OPTIONAL_V1_FIELDS = ['room', 'notes', 'snoozeUntil', 'fertilizeInterval', 'lastFertilized'];
 
 async function importBackupOnce(text, knownSpecies) {
   if (typeof text !== 'string' || text.length > 60e6) throw new Error('Datei zu groß');
@@ -295,21 +306,31 @@ async function importBackupOnce(text, knownSpecies) {
     if (photo != null) valid[i].photo = await decodePhoto(photo);
   }
   if (valid.length) await tx('plants', 'readwrite', (s) => {
-    for (const p of valid) {
+    for (let i = 0; i < valid.length; i++) {
+      const p = valid[i];
       if (full) {
         s.put(p);
         continue;
       }
+      const raw = data.plants[i];
       const get = s.get(p.uid);
       get.onsuccess = () => {
         const existing = get.result;
         const sameSpecies = existing && existing.speciesId === p.speciesId;
-        s.put({
+        const merged = {
           ...p,
           photo: existing?.photo ?? null,
           embedding: sameSpecies ? existing.embedding ?? null : null,
           refs: sameSpecies ? existing.refs ?? [] : [],
-        });
+        };
+        if (existing) {
+          for (const key of OPTIONAL_V1_FIELDS) {
+            if (!Object.prototype.hasOwnProperty.call(raw, key) && existing[key] !== undefined) {
+              merged[key] = existing[key];
+            }
+          }
+        }
+        s.put(merged);
       };
     }
   });
