@@ -80,6 +80,10 @@ export async function embedImage(blob) {
  */
 export async function classify(blob, userRefs = [], embedding = null) {
   const c = await loadClassifier();
+  if (!c.protos.labels.length) {
+    // a transient failure fetching the prototypes must not disable kNN until the next reload
+    try { c.protos = decodePrototypes(await getJSON(new URL('../data/prototypes.json', import.meta.url))); } catch { /* text-only */ }
+  }
   const img = embedding || await embedImage(blob);
   return rank(img, c, userRefs);
 }
