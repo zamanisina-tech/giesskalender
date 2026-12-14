@@ -1,5 +1,5 @@
 // Service worker: offline app shell + notification clicks. Same-origin only.
-const VERSION = 'v9';
+const VERSION = 'v10';
 // Bump together with tools/fetch_vendor.py when the model or runtime changes (stale-model guard).
 const ASSET_VERSION = 'tjs-3.0.2+clip-b16-342fdf2';
 const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/store.js', 'js/schedule.js', 'js/classifier.js', 'js/reminders.js', 'js/jpeg.js',
@@ -20,6 +20,13 @@ self.addEventListener('activate', (e) => {
   e.waitUntil((async () => {
     for (const k of await caches.keys()) {
       if (k.startsWith(PREFIX) && k !== SHELL_CACHE && k !== MODEL_CACHE) await caches.delete(k);
+    }
+    const c = await caches.open(SHELL_CACHE);
+    for (const req of await c.keys()) {
+      const u = new URL(req.url);
+      if (u.origin !== self.location.origin || !SHELL_PATHS.has(u.pathname) || u.search) {
+        await c.delete(req);
+      }
     }
     await self.clients.claim();
   })());

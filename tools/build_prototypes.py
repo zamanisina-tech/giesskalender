@@ -5,13 +5,13 @@ app/data/prototypes.json (int8-quantized unit vectors + labels).
 
 Only numbers are shipped – no reference photos.
 
-Separability rule (independent of the user's own photos): for every species, 6 reference photos
-are held out and ranked against the candidate set using the exact deployment capping and int8
-quantization (same scoring as app/js/classifier.js). A species is offered by the automatic
-recognition when it lands in the top 3 for at least 4 of its 6 held-out photos. The original
-curated species are always recognised. Every species stays selectable by search, recognised or
-not. Both app/data/plants.json and app/data/prototypes.json are staged, validated, and published
-atomically.
+Separability rule (independent of the user's own photos): for every species, we first select the
+exact deployment vectors (all for original 50, first 16 for extra species) and int8-quantize them,
+then hold out 6 rows from that set (no backfilling from beyond the shipped cap) and rank against
+the active candidate set to a fixed point (same scoring as app/js/classifier.js). A species is
+offered by automatic recognition when it lands in the top 3 for at least 4 of its 6 held-out
+photos. The original curated species are always recognised. Both app/data/plants.json and
+app/data/prototypes.json are staged, validated, and published with rollback on failure.
 
   .venv/bin/python tools/build_prototypes.py
 """
@@ -41,6 +41,18 @@ HOLD, MIN_TOP3 = 6, 4
 MIN_REFS = HOLD + 1  # need at least HOLD held-out + 1 training photo to evaluate separability
 MAX_EXTRA_VECS = 16  # cap vectors per extra species to keep prototypes.json compact (≤ 4.5 MB)
 K, W_TEXT = 3, 0.6   # must match app/js/classifier.js
+_MODEL_SHA256 = None
+
+
+def model_sha256():
+    global _MODEL_SHA256
+    if _MODEL_SHA256 is None:
+        h = hashlib.sha256()
+        with open(embed_py.MODEL, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        _MODEL_SHA256 = h.hexdigest()
+    return _MODEL_SHA256
 
 
 def safe_path(root, name, suffix=""):
@@ -57,10 +69,13 @@ def safe_path(root, name, suffix=""):
 
 def ref_fingerprint(files):
     h = hashlib.sha256()
-    h.update(f"resample={embed_py.RESAMPLE};model={embed_py.MODEL.name}\n".encode())
+    h.update(f"v2;resample={embed_py.RESAMPLE};model_sha256={model_sha256()}\n".encode())
     for f in files:
-        st = f.stat()
-        h.update(f"{f.name}:{st.st_size}:{int(st.st_mtime)}\n".encode())
+        fh = hashlib.sha256()
+        with open(f, "rb") as fp:
+            for chunk in iter(lambda: fp.read(65536), b""):
+                fh.update(chunk)
+        h.update(f"{f.name}:{fh.hexdigest()}\n".encode())
     return h.hexdigest()
 
 
@@ -80,6 +95,36 @@ def quantize_unit(M):
     return q, q.astype(np.float32) / float(SCALE)
 
 
+def atomic_save_npy(path, arr):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.tmp_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            np.save(f, arr)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path, text):
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.tmp_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def embeddings(plants):
     CACHE.mkdir(parents=True, exist_ok=True)
     out = {}
@@ -88,7 +133,14 @@ def embeddings(plants):
         ref_dir = safe_path(REFS, sid)
         cache_file = safe_path(CACHE, sid, ".npy")
         meta_file = safe_path(CACHE, sid, ".meta.json")
-        files = sorted(f for f in ref_dir.glob("*.jpg") if not f.is_symlink() and f.is_file()) if ref_dir.is_dir() else []
+        files = (
+            sorted(
+                f for f in ref_dir.glob("*.jpg")
+                if not f.name.startswith(".") and not f.is_symlink() and f.is_file()
+            )
+            if ref_dir.is_dir()
+            else []
+        )
         if len(files) < MIN_REFS:
             if i < ALWAYS:
                 raise SystemExit(f"missing reference photos for curated species {sid} ({len(files)}/{MIN_REFS})")
@@ -96,22 +148,14 @@ def embeddings(plants):
 
         fp = ref_fingerprint(files)
         E = None
-        if cache_file.exists():
-            meta_ok = True
-            if meta_file.exists():
-                try:
-                    meta_ok = json.loads(meta_file.read_text()).get("fingerprint") == fp
-                except Exception:
-                    meta_ok = False
-            if meta_ok:
-                try:
+        if cache_file.exists() and meta_file.exists():
+            try:
+                if json.loads(meta_file.read_text()).get("fingerprint") == fp:
                     loaded = np.load(cache_file)
                     if len(loaded) == len(files):
                         E = validate_embeddings(loaded, sid)
-                        if not meta_file.exists():
-                            meta_file.write_text(json.dumps({"fingerprint": fp}))
-                except Exception as e:
-                    print(f"  re-embedding invalid cache for {sid}: {e}", flush=True)
+            except Exception as e:
+                print(f"  re-embedding invalid cache for {sid}: {e}", flush=True)
         if E is None:
             raw = embed_py.embed(files)
             if len(raw) < MIN_REFS:
@@ -119,17 +163,17 @@ def embeddings(plants):
                     raise SystemExit(f"too few decodable photos for curated species {sid} ({len(raw)}/{MIN_REFS})")
                 continue
             E = validate_embeddings(raw, sid)
-            np.save(cache_file, E)
-            meta_file.write_text(json.dumps({"fingerprint": fp}))
+            atomic_save_npy(cache_file, E)
+            atomic_write_text(meta_file, json.dumps({"fingerprint": fp}))
         out[sid] = E
     return out
 
 
-def score_holdouts(eval_ids, hold, train_q, E, T, idx_by_id):
+def score_holdouts(eval_ids, hold, train_q, queries, T, idx_by_id):
     rate = {}
     for s in eval_ids:
         hits = 0
-        for q in E[s][hold[s]]:
+        for q in queries[s]:
             sc = [
                 (1 - W_TEXT) * np.sort(train_q[t] @ q)[::-1][:K].mean() + W_TEXT * float(T[idx_by_id[t]] @ q)
                 for t in eval_ids
@@ -142,22 +186,24 @@ def score_holdouts(eval_ids, hold, train_q, E, T, idx_by_id):
 def separability(ids, E, T, idx_by_id):
     rng = np.random.default_rng(1)  # fixed seed → reproducible selection
     eval_ids = [s for s in ids if s in E]
-    hold = {s: rng.choice(len(E[s]), HOLD, replace=False) for s in eval_ids}
-    # Use the exact deployment capping and int8 quantization on the training rows (excluding holdouts)
-    train_q = {}
+    # Select final shipped prototype indices FIRST and quantize to int8 BEFORE removing held-out rows
+    # (no backfilling from rows beyond the shipped cap).
+    shipped_q, hold, train_q, queries = {}, {}, {}, {}
     for s in eval_ids:
-        tr = np.delete(E[s], hold[s], axis=0)
-        if idx_by_id[s] >= ALWAYS:
-            tr = tr[:MAX_EXTRA_VECS]
-        _, dq = quantize_unit(tr)
-        train_q[s] = dq
+        mat = E[s] if idx_by_id[s] < ALWAYS else E[s][:MAX_EXTRA_VECS]
+        _, dq = quantize_unit(mat)
+        shipped_q[s] = dq
+        h_idx = rng.choice(len(mat), HOLD, replace=False)
+        hold[s] = h_idx
+        queries[s] = mat[h_idx]
+        train_q[s] = np.delete(dq, h_idx, axis=0)
 
-    # Initial pass against all eligible species, then verify against the final recognized subset
-    # until every non-forced recognized species passes >= MIN_TOP3 on the exact deployed set.
-    rate = score_holdouts(eval_ids, hold, train_q, E, T, idx_by_id)
+    # Evaluate against all eligible species, then iterate against the active recognized subset to a
+    # fixed point so every non-forced recognized species achieves >= MIN_TOP3 on the exact deployed set.
+    rate = score_holdouts(eval_ids, hold, train_q, queries, T, idx_by_id)
     active = [s for s in eval_ids if idx_by_id[s] < ALWAYS or rate[s] >= MIN_TOP3]
-    for _ in range(5):
-        sub_rate = score_holdouts(active, hold, train_q, E, T, idx_by_id)
+    for _ in range(10):
+        sub_rate = score_holdouts(active, hold, train_q, queries, T, idx_by_id)
         next_active = [s for s in active if idx_by_id[s] < ALWAYS or sub_rate[s] >= MIN_TOP3]
         rate.update(sub_rate)
         if next_active == active:
@@ -167,7 +213,7 @@ def separability(ids, E, T, idx_by_id):
 
 
 def stage_file(target, text):
-    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.tmp_")
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.tmp_", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
@@ -181,13 +227,53 @@ def stage_file(target, text):
         raise
 
 
+def publish_pair(plants_text, protos_text):
+    tmp_plants = None
+    tmp_protos = None
+    prev_plants = PLANTS.read_bytes() if PLANTS.exists() else None
+    try:
+        tmp_plants = stage_file(PLANTS, plants_text)
+        tmp_protos = stage_file(PROTOS, protos_text)
+        parsed_plants = json.loads(tmp_plants.read_text(encoding="utf-8"))
+        parsed_protos = json.loads(tmp_protos.read_text(encoding="utf-8"))
+        if {p["id"] for p in parsed_plants if p["recognize"]} != set(parsed_protos["labels"]):
+            raise ValueError("staged plants.json and prototypes.json label sets do not match")
+        os.replace(tmp_plants, PLANTS)
+        tmp_plants = None
+        try:
+            os.replace(tmp_protos, PROTOS)
+            tmp_protos = None
+        except Exception:
+            if prev_plants is not None:
+                fd, rb = tempfile.mkstemp(dir=PLANTS.parent, prefix=".plants.rollback_", suffix=".tmp")
+                try:
+                    with os.fdopen(fd, "wb") as f:
+                        f.write(prev_plants)
+                    os.chmod(rb, 0o644)
+                    os.replace(rb, PLANTS)
+                except Exception:
+                    try:
+                        os.unlink(rb)
+                    except OSError:
+                        pass
+            raise
+    finally:
+        for t in (tmp_plants, tmp_protos):
+            if t is not None:
+                try:
+                    t.unlink()
+                except OSError:
+                    pass
+
+
 def main():
     embed_py.RESAMPLE = "nearest"  # closest match to the browser's canvas downscaling (measured)
     plants = json.loads(PLANTS.read_text())
     ids = [p["id"] for p in plants]
     idx_by_id = {s: i for i, s in enumerate(ids)}
     text = json.loads((ROOT / "app/data/text-embeddings.json").read_text())
-    assert text["labels"] == ids, "run tools/build_embeddings.py first"
+    if text["labels"] != ids:
+        raise SystemExit("run tools/build_embeddings.py first")
     T = validate_embeddings(np.array(text["vectors"], dtype=np.float32), "text-embeddings")
     E = embeddings(plants)
     prev_rec = {p["id"] for p in plants if p.get("recognize")}
@@ -207,27 +293,12 @@ def main():
     q, dq = quantize_unit(V)
     validate_embeddings(dq, "quantized-prototypes")
     b64 = base64.b64encode(q.tobytes()).decode()
-    assert len(base64.b64decode(b64)) == len(labels) * DIM
+    if len(base64.b64decode(b64)) != len(labels) * DIM:
+        raise ValueError("encoded prototype byte length mismatch")
 
     plants_text = "[\n" + ",\n".join("  " + json.dumps(p, ensure_ascii=False) for p in plants) + "\n]\n"
     protos_text = json.dumps({"dim": DIM, "scale": SCALE, "labels": labels, "data": b64}, separators=(",", ":"))
-
-    # Stage and validate both outputs before publishing atomically
-    tmp_plants = stage_file(PLANTS, plants_text)
-    tmp_protos = stage_file(PROTOS, protos_text)
-    try:
-        parsed_plants = json.loads(tmp_plants.read_text())
-        parsed_protos = json.loads(tmp_protos.read_text())
-        assert {p["id"] for p in parsed_plants if p["recognize"]} == set(parsed_protos["labels"])
-        os.replace(tmp_protos, PROTOS)
-        os.replace(tmp_plants, PLANTS)
-    except Exception:
-        for t in (tmp_plants, tmp_protos):
-            try:
-                t.unlink()
-            except OSError:
-                pass
-        raise
+    publish_pair(plants_text, protos_text)
 
     new_rec = {p["id"] for p in plants if p["recognize"]}
     added = sorted(new_rec - prev_rec)

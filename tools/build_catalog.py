@@ -19,6 +19,8 @@ UA = {"User-Agent": "houseplant-catalog-build/1.0 (offline build script)", "Acce
 
 API = "https://www.wikidata.org/w/api.php"
 FAMILY_RANK = "Q35409"
+MAX_API_BYTES = 10 * 1024 * 1024
+BAD_MARKUP_RE = re.compile(r"[<>{}\\]")
 
 
 def api(params, tries=8):
@@ -26,7 +28,16 @@ def api(params, tries=8):
     for attempt in range(tries):
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=60) as r:
-                data = json.load(r)
+                chunks, total = [], 0
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_API_BYTES:
+                        raise ValueError(f"Wikidata response exceeds {MAX_API_BYTES} bytes")
+                    chunks.append(chunk)
+                data = json.loads(b"".join(chunks))
             if data.get("error", {}).get("code") == "maxlag":
                 raise urllib.error.HTTPError(url, 503, "maxlag", {}, None)
             if "error" in data:  # never fail silently
@@ -162,28 +173,53 @@ def clean_names(names, exclude):
     seen, out = {n.casefold() for n in exclude}, []
     for n in names:
         n = sanitize_text(n)
-        if 2 <= len(n) <= 60 and n.casefold() not in seen and not re.search(r"[<>{}\\]", n):
+        if 2 <= len(n) <= 60 and n.casefold() not in seen and not BAD_MARKUP_RE.search(n):
             seen.add(n.casefold()); out.append(n)
     return out[:8]
 
 
-def validate_species(p):
-    assert ID_RE.fullmatch(p["id"]), p["id"]
-    assert 1 <= p["summer"] <= 90 and 1 <= p["winter"] <= 90, p["id"]
-    for k in ("de", "latin", "light", "tip"):
+def _check_clean_str(val, sid, field, max_len=None):
+    if not isinstance(val, str) or not val:
+        raise ValueError(f"{sid}: {field} must be a non-empty string")
+    if any(unicodedata.category(c) in ("Cc", "Cf") for c in val):
+        raise ValueError(f"{sid}: {field} contains control/format characters")
+    if BAD_MARKUP_RE.search(val):
+        raise ValueError(f"{sid}: {field} contains disallowed markup characters")
+    if max_len is not None and len(val) > max_len:
+        raise ValueError(f"{sid}: {field} exceeds {max_len} characters")
+
+
+def validate_species(p, valid_groups=None):
+    sid = p.get("id")
+    if not isinstance(sid, str) or not ID_RE.fullmatch(sid):
+        raise ValueError(f"invalid species id: {sid!r}")
+    for k in ("summer", "winter"):
         v = p.get(k)
-        assert isinstance(v, str) and v and not any(unicodedata.category(c) in ("Cc", "Cf") for c in v), (p["id"], k)
-    assert isinstance(p.get("en"), list) and p["en"], (p["id"], "en")
-    for e in p["en"]:
-        assert isinstance(e, str) and e and not any(unicodedata.category(c) in ("Cc", "Cf") for c in e), (p["id"], "en")
+        if not isinstance(v, int) or isinstance(v, bool) or not (1 <= v <= 90):
+            raise ValueError(f"{sid}: {k} must be an integer in 1..90, got {v!r}")
+    for k in ("de", "latin", "light", "tip", "inat"):
+        _check_clean_str(p.get(k), sid, k)
+    if "group" in p:
+        _check_clean_str(p["group"], sid, "group")
+        if valid_groups is not None and p["group"] not in valid_groups:
+            raise ValueError(f"{sid}: unknown group {p['group']!r}")
+    en = p.get("en")
+    if not isinstance(en, list) or not en:
+        raise ValueError(f"{sid}: en must be a non-empty list")
+    for e in en:
+        _check_clean_str(e, sid, "en")
     if "family" in p:
-        assert isinstance(p["family"], str) and p["family"] and not any(unicodedata.category(c) in ("Cc", "Cf") for c in p["family"]), (p["id"], "family")
+        _check_clean_str(p["family"], sid, "family")
     if "wikidata" in p:
-        assert re.fullmatch(r"Q[1-9]\d*", str(p["wikidata"])), (p["id"], "wikidata")
+        if not isinstance(p["wikidata"], str) or not re.fullmatch(r"Q[1-9]\d*", p["wikidata"]):
+            raise ValueError(f"{sid}: invalid wikidata QID {p['wikidata']!r}")
     if "inat_id" in p:
-        assert isinstance(p["inat_id"], int) and p["inat_id"] > 0, (p["id"], "inat_id")
+        if not isinstance(p["inat_id"], int) or isinstance(p["inat_id"], bool) or p["inat_id"] <= 0:
+            raise ValueError(f"{sid}: invalid inat_id {p['inat_id']!r}")
     for a in p.get("aliases", []):
-        assert isinstance(a, str) and 2 <= len(a) <= 60 and not any(unicodedata.category(c) in ("Cc", "Cf") for c in a), (p["id"], "aliases")
+        _check_clean_str(a, sid, "aliases", max_len=60)
+        if len(a) < 2:
+            raise ValueError(f"{sid}: alias too short: {a!r}")
 
 
 def main():
@@ -196,11 +232,15 @@ def main():
     keep = {p["id"]: p for p in existing}
 
     for s in extra:
-        assert ID_RE.match(s["id"]), s["id"]
-        assert s["id"] not in keep, f"id clash with existing species: {s['id']}"
-        assert s["group"] in groups, s
+        if not ID_RE.fullmatch(str(s.get("id", ""))):
+            raise ValueError(f"invalid species id in catalog_source.json: {s.get('id')!r}")
+        if s["id"] in keep:
+            raise ValueError(f"id clash with existing species: {s['id']}")
+        if s.get("group") not in groups:
+            raise ValueError(f"unknown group for {s['id']}: {s.get('group')!r}")
     ids = [s["id"] for s in extra]
-    assert len(ids) == len(set(ids)), "duplicate ids in catalog_source.json"
+    if len(ids) != len(set(ids)):
+        raise ValueError("duplicate ids in catalog_source.json")
 
     taxon = lambda p: p.get("inat_name") or p.get("inat") or p["latin"]
     wd = wikidata(sorted({taxon(p) for p in existing} | {taxon(s) for s in extra}), refresh)
@@ -239,7 +279,7 @@ def main():
         out.append(p)
 
     for p in out:
-        validate_species(p)
+        validate_species(p, valid_groups=groups)
     text = "[\n" + ",\n".join("  " + json.dumps(p, ensure_ascii=False) for p in out) + "\n]\n"
     fd, tmp = tempfile.mkstemp(dir=OUT.parent, prefix=".plants.json.tmp_")
     try:

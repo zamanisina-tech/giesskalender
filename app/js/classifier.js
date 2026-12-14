@@ -26,9 +26,8 @@ async function getJSON(url) {
   return r.json();
 }
 
-export function decodePrototypes(p) {
-  if (!p || typeof p !== 'object' || p.dim !== 512 ||
-      typeof p.scale !== 'number' || !Number.isFinite(p.scale) || p.scale <= 0 ||
+export function decodePrototypes(p, validLabels = null) {
+  if (!p || typeof p !== 'object' || p.dim !== 512 || p.scale !== 127 ||
       !Array.isArray(p.labels) || typeof p.data !== 'string') {
     throw new Error('Ungültige Prototyp-Metadaten');
   }
@@ -40,18 +39,23 @@ export function decodePrototypes(p) {
   for (let i = 0; i < bin.length; i++) q[i] = (bin.charCodeAt(i) << 24) >> 24;
   const vecs = [];
   for (let i = 0; i < p.labels.length; i++) {
-    if (typeof p.labels[i] !== 'string' || !p.labels[i]) {
+    const label = p.labels[i];
+    if (typeof label !== 'string' || !label || (validLabels && !validLabels.has(label))) {
       throw new Error('Ungültiges Prototyp-Label');
     }
     const v = new Float32Array(p.dim);
     let normSq = 0;
     for (let k = 0; k < p.dim; k++) {
-      const val = q[i * p.dim + k] / p.scale;
-      if (!Number.isFinite(val)) throw new Error('Ungültiger Prototyp-Wert');
-      v[k] = val;
-      normSq += val * val;
+      const raw = q[i * p.dim + k];
+      if (raw < -127 || raw > 127) throw new Error('Ungültiger Prototyp-Bytewert');
+      v[k] = raw / p.scale;
+      if (!Number.isFinite(v[k])) throw new Error('Ungültiger Prototyp-Wert');
+      normSq += v[k] * v[k];
     }
-    if (!(normSq > 0)) throw new Error('Null-Vektor in Prototypen');
+    const norm = Math.sqrt(normSq);
+    if (!Number.isFinite(norm) || norm < 0.9 || norm > 1.1) {
+      throw new Error('Ungültige Prototyp-Norm');
+    }
     vecs.push(v);
   }
   return { labels: p.labels, vecs };
@@ -62,12 +66,17 @@ export function loadClassifier(base = new URL('../', import.meta.url).href) {
   if (!ready) {
     ready = (async () => {
       configure(base);
-      const [processor, model, text, protos] = await Promise.all([
+      const [processor, model, text, rawProtos] = await Promise.all([
         AutoProcessor.from_pretrained(MODEL_ID),
         CLIPVisionModelWithProjection.from_pretrained(MODEL_ID, { dtype: 'q8', device: 'wasm' }),
         getJSON(new URL('data/text-embeddings.json', base)),
-        getJSON(new URL('data/prototypes.json', base)).then(decodePrototypes).catch(() => ({ labels: [], vecs: [] })),
+        getJSON(new URL('data/prototypes.json', base)).catch(() => null),
       ]);
+      const validLabels = new Set(Array.isArray(text.labels) ? text.labels : []);
+      let protos = { labels: [], vecs: [] };
+      if (rawProtos) {
+        try { protos = decodePrototypes(rawProtos, validLabels); } catch { /* text-only fallback */ }
+      }
       return { processor, model, text, protos };
     })();
     ready.catch(() => { ready = null; });
@@ -100,7 +109,10 @@ export async function classify(blob, userRefs = [], embedding = null) {
   const c = await loadClassifier();
   if (!c.protos.labels.length) {
     // a transient failure fetching the prototypes must not disable kNN until the next reload
-    try { c.protos = decodePrototypes(await getJSON(new URL("../data/prototypes.json", import.meta.url))); } catch { /* text-only */ }
+    try {
+      const validLabels = new Set(Array.isArray(c.text.labels) ? c.text.labels : []);
+      c.protos = decodePrototypes(await getJSON(new URL('../data/prototypes.json', import.meta.url)), validLabels);
+    } catch { /* text-only */ }
   }
   const img = embedding || await embedImage(blob);
   return rank(img, c, userRefs);

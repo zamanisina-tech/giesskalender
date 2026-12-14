@@ -100,23 +100,29 @@ Die Startdatenbank mit Fotos der Wohnung liegt bewusst nicht im (öffentlichen) 
 
 Der interne Pflanzenkatalog wurde von 169 auf 388 Arten erweitert (+219 Arten aus den Bereichen
 Zimmerpflanzen, Balkon & Kübel, Küchenkräuter, Obst & Gemüse, Sukkulenten & Kakteen sowie
-Orchideen, Farne, Fleischfressende und Blühpflanzen). Alle Anreicherungen (Wikidata CC0) und
+Orchideen, Farne & Karnivoren sowie Blühpflanzen). Alle Anreicherungen (Wikidata CC0) und
 Referenz-Embeddings (iNaturalist) erfolgen ausschließlich zur Build-Zeit; zur Laufzeit entstehen
-keine Fremd-Requests. Die ausgelieferte Prototyp-Abdeckung umfasst 187 Arten (4.192 int8-Vektoren,
-geprüft mit derselben Kappung und Quantisierung auf zurückgehaltenen Testbildern); zusätzlich
-berücksichtigt `classifier.js` lokal bestätigte Benutzerfotos (`userRefs`) und fällt bei fehlender
-oder ungültiger Prototyp-Datei automatisch auf reine Text-Embeddings zurück.
+keine Fremd-Requests. Die ausgelieferte Prototyp-Abdeckung umfasst 179 Arten (4.064 int8-Vektoren,
+geprüft auf den exakt ausgelieferten gekappten und quantisierten Vektoren ohne Nachfüllen auf
+zurückgehaltenen Testbildern bis zum Fixpunkt); zusätzlich berücksichtigt `classifier.js` lokal
+bestätigte Benutzerfotos (`userRefs`) und fällt bei fehlender oder ungültiger Prototyp-Datei
+automatisch auf reine Text-Embeddings zurück.
 
 Härtung nach Codex-Audit:
-- **Build-Skripte:** `tools/fetch_references.py` erzwingt HTTPS und eine Host-Allowlist inkl.
-  Redirect-Prüfung (SSRF-Schutz), begrenzte Streaming-Downloads mit Pillow-Validierung, atomare
-  Schreibvorgänge, `ID_RE`-Pfadprüfung ohne Symlinks und exakte Taxon-Treffer. `tools/build_catalog.py`
-  entfernt Unicode-Steuer-/Formatzeichen (`Cc`/`Cf`) in allen generierten Textfeldern und validiert
-  alle Felder zentral. `tools/build_prototypes.py` prüft Cache-Fingerprints, Vektor-Dimensionen,
-  Endlichkeit und Normen und veröffentlicht `plants.json` und `prototypes.json` atomar nach Validierung.
-- **Laufzeit & Service Worker:** `decodePrototypes()` in `app/js/classifier.js` prüft Metadaten,
-  exakte Bytelänge, Endlichkeit und Nicht-Null-Normen und wirft bei defekten Bundles für sauberen
-  Fallback. `app/sw.js` (`v9`) schreibt nur bekannte `SHELL`-Pfade ohne Query-Strings in den Shell-Cache.
+- **Build-Skripte:** `tools/fetch_references.py` erzwingt HTTPS auf Port 443 und eine Host-Allowlist
+  inkl. Redirect-Prüfung (SSRF-Schutz), eine gemeinsame Gesamt-Deadline über Retries und Chunks,
+  Pillow-Größenprüfung vor dem Dekodieren (`Image.MAX_IMAGE_PIXELS` + `im.size`), positive Integer-Foto-IDs
+  mit Pfad-Containment-Prüfung, `.tmp`-Staging, Validierung vorhandener Bilder und Non-Zero-Exit bei
+  Teilfehlern. `tools/build_catalog.py` begrenzt Wikidata-Antworten auf 10 MB, entfernt Unicode-Steuer-/Formatzeichen
+  (`Cc`/`Cf`) und prüft alle generierten Felder mit regulären Exceptions. `tools/build_prototypes.py`
+  nutzt SHA-256-Inhalts-Fingerprints (Fotos + ONNX-Modell + Resample) ohne Legacy-Vertrauen, prüft
+  Vektor-Dimensionen, Endlichkeit und Normen und veröffentlicht `plants.json` und `prototypes.json`
+  gestaged mit automatischem Rollback bei Fehler im zweiten Rename.
+- **Laufzeit & Service Worker:** `decodePrototypes()` in `app/js/classifier.js` prüft festes Format
+  (`dim === 512`, `scale === 127`, signed int8 `[-127, 127]`, exakte Bytelänge), Float32-Endlichkeit,
+  Nahe-Einheitsnorm (`0.9–1.1`) und Label-Zugehörigkeit zum Textkatalog für sauberen Fallback. `app/sw.js`
+  (`v10`) löscht veraltete Shell-Caches beim Aktivieren, bereinigt nicht-kanonische Einträge und speichert
+  nur bekannte `SHELL`-Pfade ohne Query-Strings.
 - **DOM & Barrierefreiheit:** Kategorie-Filterleiste und Suchbegriffe in `app/js/app.js` nutzen
   ausschließlich `createElement`/`textContent` (kein `innerHTML`, keine Inline-Styles), beide
   Art-`<select>`-Felder besitzen barrierefreie Namen und Kategorie-Chips eine Touch-Höhe von 44 px.

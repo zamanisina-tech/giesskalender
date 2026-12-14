@@ -348,7 +348,7 @@ export const SPECIES_CATEGORIES = [
   { id: 'herb', label: 'Kräuter, Obst & Gemüse', groups: new Set(['herb', 'edible']) },
   { id: 'succulent', label: 'Sukkulenten & Kakteen', groups: new Set(['succulent', 'succ_shade', 'cactus', 'epi_cactus']) },
   { id: 'flowering', label: 'Blühpflanzen', groups: new Set(['flowering']) },
-  { id: 'special', label: 'Orchideen, Farne & Co.', groups: new Set(['orchid', 'fern', 'bog']) },
+  { id: 'special', label: 'Orchideen, Farne & Karnivoren', groups: new Set(['orchid', 'fern', 'bog']) },
 ];
 
 export function speciesGroup(s) {
