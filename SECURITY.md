@@ -95,3 +95,13 @@ In Browsern ohne Web-Locks-API (`navigator.locks`, iOS/Safari unterstützt sie a
 Cross-Tab-Lease-Fallback für normale Schreibzugriffe außerhalb der Schreibtransaktion und bricht das
 Warten nach 30 s ab.
 Die Startdatenbank mit Fotos der Wohnung liegt bewusst nicht im (öffentlichen) Repository.
+
+## Nachtrag: Katalog-Erweiterung & Kategorie-Suche (14.12.2026)
+
+Der interne Pflanzenkatalog wurde von 169 auf 388 Arten erweitert (+219 Arten aus den Bereichen
+Zimmerpflanzen, Balkon & Kübel, Küchenkräuter & Obst/Gemüse, Sukkulenten & Kakteen sowie
+Orchideen, Farne, Fleischfressende und Blühpflanzen). Alle Anreicherungen (Wikidata CC0) und
+Referenz-Embeddings (iNaturalist, 195 automatisch erkannte Arten, übrige rein über Suche) erfolgen
+weiterhin ausschließlich zur Build-Zeit; zur Laufzeit entstehen keine Fremd-Requests. Die neue
+Kategorie-Filterleiste und die erweiterten deutschen Suchbegriffe in `app/js/app.js` nutzen
+ausschließlich `createElement`/`textContent` ohne `innerHTML` oder Inline-Styles (CSP-sauber).
