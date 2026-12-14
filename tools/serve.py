@@ -11,8 +11,8 @@ import pathlib
 import threading
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-# Only these top-level folders are served at all; everything else (.git, .venv, tests) is 404.
-ALLOWED_PREFIXES = ("/app/", "/tools/embed.html", "/build-cache/", "/tests/fixtures/")
+ALLOWED_DIRS = ("app", "build-cache", "tests/fixtures")
+ALLOWED_FILES = ("tools/embed.html",)
 
 SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -36,17 +36,25 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         ".svg": "image/svg+xml",
     }
 
-    def do_GET(self):
+    def send_head(self):
         path = self.path.split("?", 1)[0]
         if path in ("/", ""):
             self.send_response(302)
             self.send_header("Location", "/app/")
             self.end_headers()
-            return
-        if not path.startswith(ALLOWED_PREFIXES) or ".." in path:
+            return None
+        root = pathlib.Path(self.directory).resolve()
+        try:
+            file = pathlib.Path(self.translate_path(self.path)).resolve().relative_to(root)
+        except (OSError, RuntimeError, ValueError):
             self.send_error(404)
-            return
-        super().do_GET()
+            return None
+        if file.as_posix() not in ALLOWED_FILES and not any(
+            file.is_relative_to(folder) for folder in ALLOWED_DIRS
+        ):
+            self.send_error(404)
+            return None
+        return super().send_head()
 
     def list_directory(self, path):  # no directory listings
         self.send_error(404)
