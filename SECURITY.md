@@ -1,0 +1,48 @@
+# Security-Audit – Gießkalender (PWA)
+
+Stand: 14.12.2026 · Umfang: gesamter Code in diesem Repo (App, Service Worker, Build-Tools, CI)
+
+## Architektur & Angriffsfläche
+
+| Komponente | Bewertung |
+|---|---|
+| Backend / Server-API | **keines** – statische Dateien (GitHub Pages, HTTPS) |
+| Accounts / Passwörter / API-Keys | **keine** |
+| Netzwerkzugriffe zur Laufzeit | ausschließlich eigener Origin (E2E-Test prüft jeden Request) |
+| Pflanzenerkennung | CLIP-Modell läuft **auf dem Gerät** (WASM); Fotos verlassen das Gerät nie |
+| Datenhaltung | IndexedDB auf dem iPhone (durch iOS-Datenschutz verschlüsselt) |
+| Eingaben von außen | Fotos, Pflanzenname, Backup-JSON-Import |
+
+Bewusste Entscheidung: Eine Cloud-Erkennung (z. B. Claude Vision) wurde **nicht** eingebaut, weil
+sie einen API-Key im Browser und das Hochladen privater Wohnungsfotos erfordert hätte.
+
+## Prüfpunkte und Ergebnisse
+
+| # | Risiko | Maßnahme | Nachweis |
+|---|---|---|---|
+| 1 | XSS über Pflanzennamen | DOM nur über `textContent`/`createElement`, kein `innerHTML`/`eval` im App-Code | `test_xss_name_is_rendered_as_text`, grep-Scan |
+| 2 | Script-Injection allgemein | Strikte CSP: `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'`, keine Inline-Skripte/-Styles | jeder E2E-Test prüft 0 CSP-Verstöße; CSP blockiert nachweislich `eval` |
+| 3 | Datenabfluss an Dritte | Kein CDN, kein Tracking; Modell & Runtime self-hosted, `allowRemoteModels=false`; `connect-src 'self'` | `assert_clean()` in allen E2E-Tests: keine Fremd-Requests |
+| 4 | Standort-Leak über Foto-EXIF (GPS) | Foto wird über Canvas neu kodiert, zusätzlich alle APP1–APP15/COM-Segmente entfernt (WebKit schreibt eigenes EXIF) | `test_photo_recognition_creates_schedule` prüft: kein `Exif` im gespeicherten JPEG |
+| 5 | Kalender-Injection (.ics) | RFC-5545-Escaping von `\ ; , \n`, Steuerzeichen entfernt, Zeilenfaltung, UID auf `[A-Za-z0-9-]` beschränkt | `test_ics_valid_escaped_and_folded` (Name mit `\nBEGIN:VEVENT…`) |
+| 6 | Bösartiger Backup-Import | Größenlimit 2 MB, Formatprüfung, Schema-Validierung je Feld (UID-Regex, Datum, Intervall 1–90, Länge), unbekannte Arten verworfen; Objekte werden neu aufgebaut (kein Prototype-Pollution) | `test_backup_roundtrip_and_malicious_import` (Pfad-Traversal-UID, Intervall 99999, `javascript:`-Datum, `__proto__`) |
+| 7 | Clickjacking | GitHub Pages kann keine Header setzen → App verweigert Start im Frame (`top !== self`) | Code-Review |
+| 8 | Supply Chain (Laufzeit) | transformers.js 3.0.2 + CLIP-Modell auf feste Version/Commit-SHA gepinnt, **SHA-256-Lockfile** (`tools/vendor.lock.json`), Abbruch bei Abweichung | `fetch_vendor.py` (läuft auch in CI) |
+| 9 | Supply Chain (CI) | GitHub Actions auf Commit-SHAs gepinnt, `permissions: contents: read`, `persist-credentials: false`, nur `app/` wird veröffentlicht | `.github/workflows/pages.yml` |
+| 10 | Bekannte Schwachstellen (ausgelieferter Code) | OSV-Abfrage `@huggingface/transformers@3.0.2`, gebündeltes `onnxruntime-web` 1.20/1.21-dev | **0 Funde** |
+| 11 | Private Fotos im Repo | `.gitignore` für `*.jpeg`, `*.heic`, `tests/fixtures/`, `build-cache/` | `git status` geprüft |
+| 12 | Service Worker | nur Same-Origin-GET, nur 200-Antworten gecacht, alte Caches werden gelöscht | Code-Review, Offline-Test |
+| 13 | Dev-Server | bindet nur an 127.0.0.1, Pfad-Allowlist, kein Directory-Listing | Code-Review |
+| 14 | Secrets | keine im Code / Repo | grep-Scan |
+
+## Restrisiken (akzeptiert)
+
+- **`'wasm-unsafe-eval'`** in der CSP ist für die On-Device-KI (WebAssembly) nötig; erlaubt kein JS-`eval`.
+- **Benachrichtigungstext** (Pflanzennamen) kann auf dem Sperrbildschirm erscheinen.
+- **Dev-Werkzeuge**: `pip-audit` meldet Schwachstellen in transitiven Paketen der lokalen
+  Python-3.9-Testumgebung (u. a. `urllib3`, `setuptools`). Fixes erfordern Python ≥ 3.10.
+  Nicht ausgeliefert, nur lokal gegen 127.0.0.1 genutzt. **Empfehlung:** Testumgebung mit Python 3.12 aufsetzen.
+- **Referenz-Embeddings** stammen aus iNaturalist-Fotos (CC-Lizenzen, teils NC) – nur Zahlenvektoren,
+  keine Bilder werden ausgeliefert; für private, nicht-kommerzielle Nutzung vorgesehen.
+- Falsche Arterkennung ist kein Sicherheits-, aber ein Pflegerisiko → Vorschläge müssen bestätigt werden,
+  Intervall ist jederzeit editierbar. Keine Giftigkeitsaussagen in der App.

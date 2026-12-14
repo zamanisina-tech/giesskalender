@@ -1,0 +1,7 @@
+# test & build tooling only – nothing here ships to the phone
+playwright==1.48.0
+pytest==8.3.3
+icalendar==6.0.1
+numpy==1.26.4
+pillow==11.0.0
+pip-audit==2.7.3

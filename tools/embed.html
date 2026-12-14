@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Build embeddings</title>
+<script type="module">
+  // Build-time helper: CLIP text embeddings (for the species table) and image embeddings (benchmarks).
+  import { env, AutoTokenizer, CLIPTextModelWithProjection } from '/app/vendor/transformers.min.js';
+  import { embedImage, loadClassifier } from '/app/js/classifier.js';
+  const MODEL = 'Xenova/clip-vit-base-patch16';
+  let tok, model;
+  window.embedTexts = async (texts) => {
+    if (!tok) {
+      await loadClassifier(new URL('/app/', location.href).href); // configures env for the app model
+      env.localModelPath = new URL('/build-cache/models/', location.href).href;
+      tok = await AutoTokenizer.from_pretrained(MODEL);
+      model = await CLIPTextModelWithProjection.from_pretrained(MODEL, { dtype: 'q8' });
+    }
+    const out = [];
+    for (let i = 0; i < texts.length; i += 32) {
+      const inputs = tok(texts.slice(i, i + 32), { padding: true, truncation: true });
+      const { text_embeds } = await model(inputs);
+      const [n, d] = text_embeds.dims;
+      for (let j = 0; j < n; j++) {
+        const v = Array.from(text_embeds.data.slice(j * d, (j + 1) * d));
+        const norm = Math.hypot(...v);
+        out.push(v.map((x) => x / norm));
+      }
+    }
+    return out;
+  };
+  window.embedImages = async (urls) => {
+    await loadClassifier(new URL('/app/', location.href).href);
+    const out = [];
+    for (const u of urls) out.push(Array.from(await embedImage(await (await fetch(u)).blob())));
+    return out;
+  };
+  window.ready = true;
+</script>

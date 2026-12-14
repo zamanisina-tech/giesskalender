@@ -1,0 +1,13 @@
+# local tooling
+.venv/
+__pycache__/
+.pytest_cache/
+.DS_Store
+# downloaded/large artifacts (fetched + hash-verified by tools/fetch_vendor.py)
+app/vendor/
+app/models/
+build-cache/
+# private photos – never commit
+tests/fixtures/
+*.jpeg
+*.heic
