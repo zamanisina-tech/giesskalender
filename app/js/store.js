@@ -83,7 +83,10 @@ export async function updatePlant(uid, mutate, { photo } = {}) {
           const draft = { ...raw, history: [...(raw.history || [])], refs: [...(raw.refs || [])] };
           delete draft.photo;
           if (mutate(draft) === false) return;
-          const v = validatePlant({ ...draft, uid: raw.uid, photo: null });
+          const v = validatePlant(
+            { ...draft, uid: raw.uid, photo: null },
+            { allowFutureFertilized: draft.lastFertilized === raw.lastFertilized },
+          );
           const row = { ...v, photo: photoRow !== undefined ? photoRow : raw.photo ?? null };
           s.put(row);
           saved = hydrate(row);
@@ -135,7 +138,7 @@ function validDate(value) {
 }
 
 /** Strict schema check – used for every write and for backup imports (untrusted input). */
-export function validatePlant(p) {
+export function validatePlant(p, { allowFutureFertilized = false } = {}) {
   if (!p || typeof p !== 'object') throw new Error('Ungültige Pflanze');
   const name = typeof p.name === 'string' ? p.name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60) : '';
   if (!name) throw new Error('Name fehlt');
@@ -158,7 +161,7 @@ export function validatePlant(p) {
   }
   const fi = p.fertilizeInterval == null ? null : p.fertilizeInterval;
   if (fi !== null && !(fi >= 7 && fi <= 180)) throw new Error('Dünge-Intervall muss zwischen 7 und 180 Tagen liegen');
-  if (p.lastFertilized != null && (!validDate(p.lastFertilized) || p.lastFertilized > toISODate(new Date()))) {
+  if (p.lastFertilized != null && (!validDate(p.lastFertilized) || (!allowFutureFertilized && p.lastFertilized > toISODate(new Date())))) {
     throw new Error('Ungültiges Düngedatum');
   }
   const lastFertilized = p.lastFertilized ?? null;
@@ -254,17 +257,72 @@ function exceedsUtf8Limit(text, limit) {
 /** Backup import – treats the file as untrusted input. Serialized to prevent overlapping imports. */
 let importChain = Promise.resolve();
 let activeImports = 0;
+const IMPORT_LOCK = 'giesskalender-import';
+const IMPORT_LEASE_KEY = 'importLease';
+const IMPORT_LEASE_TTL = 30_000;
+
+function waitForLeaseRelease() {
+  return new Promise((resolve) => {
+    let settled = false;
+    let bc = null;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { bc?.close(); } catch { /* ignore */ }
+      resolve();
+    };
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        bc = new BroadcastChannel(IMPORT_LOCK);
+        bc.onmessage = (ev) => { if (ev.data === 'done') done(); };
+      } catch { bc = null; }
+    }
+    const timer = setTimeout(done, 50);
+  });
+}
+
+async function waitCrossTabLease() {
+  const deadline = Date.now() + IMPORT_LEASE_TTL;
+  while (Date.now() < deadline) {
+    const lease = await getKV(IMPORT_LEASE_KEY).catch(() => null);
+    if (!lease || typeof lease.ts !== 'number' || Date.now() - lease.ts >= IMPORT_LEASE_TTL) return;
+    await waitForLeaseRelease();
+  }
+}
+
+function broadcastLeaseDone() {
+  if (typeof BroadcastChannel !== 'function') return;
+  try {
+    const bc = new BroadcastChannel(IMPORT_LOCK);
+    bc.postMessage('done');
+    bc.close();
+  } catch { /* ignore */ }
+}
 
 function withPlantWriteLock(fn) {
-  const run = () => (navigator.locks ? navigator.locks.request('giesskalender-import', { mode: 'shared' }, fn) : fn());
+  const run = async () => {
+    if (navigator.locks) return navigator.locks.request(IMPORT_LOCK, { mode: 'shared' }, fn);
+    await waitCrossTabLease();
+    return fn();
+  };
   return activeImports > 0 ? importChain.then(run, run) : run();
 }
 
 export function importBackup(text, knownSpecies) {
   activeImports++;
-  const run = () => {
-    const work = () => importBackupOnce(text, knownSpecies);
-    return navigator.locks ? navigator.locks.request('giesskalender-import', work) : work();
+  const run = async () => {
+    if (navigator.locks) return navigator.locks.request(IMPORT_LOCK, () => importBackupOnce(text, knownSpecies));
+    await waitCrossTabLease();
+    const id = newUid();
+    await setKV(IMPORT_LEASE_KEY, { id, ts: Date.now() }).catch(() => {});
+    try {
+      return await importBackupOnce(text, knownSpecies);
+    } finally {
+      const cur = await getKV(IMPORT_LEASE_KEY).catch(() => null);
+      if (cur && cur.id === id) await tx('kv', 'readwrite', (s) => s.delete(IMPORT_LEASE_KEY)).catch(() => {});
+      broadcastLeaseDone();
+    }
   };
   const next = importChain.then(run, run);
   importChain = next.catch(() => {}).finally(() => { activeImports--; });

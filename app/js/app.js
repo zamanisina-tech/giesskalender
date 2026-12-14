@@ -77,9 +77,11 @@ function go(next) {
 }
 
 let renderGen = 0;
+let activeDetailSync = null;
 
 async function render() {
   const g = ++renderGen;
+  activeDetailSync = null;
   releaseUrls();
   if (view.name === 'list') return renderList(g);
   if (view.name === 'add') return renderAdd(g);
@@ -174,24 +176,28 @@ async function waterOnce(uid) {
   const day = today();
   let prevLast = null;
   let prevSnooze = null;
+  let nextHistory = null;
   const p = await store.updatePlant(uid, (d) => {
     prevLast = d.lastWatered;
     prevSnooze = d.snoozeUntil ?? null;
     d.lastWatered = day;
     d.snoozeUntil = null;
     d.history.push(day);
+    nextHistory = [...d.history];
   });
   if (!p) return go(view); // deleted meanwhile
   await store.setKV('calendarStale', true);
   toast(`${p.name} gegossen ✓`, {
     label: 'Rückgängig',
-    // undo only the watering it belongs to – never overwrite later changes
+    // undo only the watering it belongs to – never overwrite later changes (including same-day waterings)
     fn: async () => {
       const reverted = await store.updatePlant(uid, (d) => {
-        if (d.lastWatered !== day || d.history[d.history.length - 1] !== day) return false;
+        if (d.lastWatered !== day ||
+            d.history.length !== nextHistory.length ||
+            !d.history.every((x, i) => x === nextHistory[i])) return false;
         d.history.pop();
         d.lastWatered = prevLast;
-        d.snoozeUntil = prevSnooze;
+        if ((d.snoozeUntil ?? null) === null) d.snoozeUntil = prevSnooze;
       });
       if (reverted) await store.setKV('calendarStale', true);
       go(view);
@@ -200,8 +206,16 @@ async function waterOnce(uid) {
   go(view);
 }
 
+function refreshPlantView(uid, plant) {
+  if (plant && activeDetailSync && activeDetailSync.uid === uid) {
+    activeDetailSync.sync(plant);
+  } else {
+    go(view);
+  }
+}
+
 const snoozing = new Set();
-async function snooze(uid, extraDays = 2, { onDone } = {}) {
+async function snooze(uid, extraDays = 2) {
   if (snoozing.has(uid)) return;
   snoozing.add(uid);
   try {
@@ -222,17 +236,15 @@ async function snooze(uid, extraDays = 2, { onDone } = {}) {
           d.snoozeUntil = prevSnooze;
         });
         if (reverted) await store.setKV('calendarStale', true);
-        if (reverted && onDone && view.name === 'detail' && view.uid === uid) onDone(reverted);
-        else go(view);
+        refreshPlantView(uid, reverted);
       },
     });
-    if (onDone) onDone(p);
-    else go(view);
+    refreshPlantView(uid, p);
   } finally { snoozing.delete(uid); }
 }
 
 const fertilizing = new Set();
-async function fertilize(uid, { onDone } = {}) {
+async function fertilize(uid) {
   if (fertilizing.has(uid)) return;
   fertilizing.add(uid);
   try {
@@ -250,12 +262,10 @@ async function fertilize(uid, { onDone } = {}) {
           if (d.lastFertilized !== day) return false;
           d.lastFertilized = prevFert;
         });
-        if (reverted && onDone && view.name === 'detail' && view.uid === uid) onDone(reverted);
-        else go(view);
+        refreshPlantView(uid, reverted);
       },
     });
-    if (onDone) onDone(p);
-    else go(view);
+    refreshPlantView(uid, p);
   } finally { fertilizing.delete(uid); }
 }
 
@@ -596,9 +606,10 @@ async function renderDetail(uid, g) {
   const origRoom = p.room || null;
   const origNotes = p.notes || '';
   const origLast = p.lastWatered;
+  const origInterval = String(intervalFor(p, sp, new Date()));
   const origFertInterval = p.fertilizeInterval ?? null;
   let origLastFert = p.lastFertilized || null;
-  const $interval = h('input', { type: 'number', min: 1, max: 90, value: intervalFor(p, sp, new Date()), 'data-testid': 'detail-interval' });
+  const $interval = h('input', { type: 'number', min: 1, max: 90, value: origInterval, 'data-testid': 'detail-interval' });
   const $name = h('input', { type: 'text', maxlength: 60, value: p.name, 'data-testid': 'detail-name' });
   const $room = h('input', { type: 'text', maxlength: 40, list: 'detail-room-suggestions', value: p.room || '', 'data-testid': 'detail-room', autocomplete: 'off', placeholder: 'z. B. Wohnzimmer, Küche' });
   const $last = h('input', { type: 'date', value: p.lastWatered, max: today(), 'data-testid': 'detail-last-watered' });
@@ -749,7 +760,7 @@ async function renderDetail(uid, g) {
         if (nextSpeciesId !== origSpeciesId) d.speciesId = nextSpeciesId;
         if (nextRoom !== origRoom) d.room = nextRoom;
         if ($notes.value !== origNotes) d.notes = $notes.value;
-        if (intervalTouched || nextSpeciesId !== origSpeciesId) d.customInterval = iv === seasonal ? null : iv;
+        if ($interval.value !== origInterval || nextSpeciesId !== origSpeciesId) d.customInterval = iv === seasonal ? null : iv;
         if (fi !== origFertInterval) d.fertilizeInterval = fi;
         if (lf !== origLastFert) d.lastFertilized = lf;
         if ($last.value && $last.value !== origLast) {
@@ -775,14 +786,17 @@ async function renderDetail(uid, g) {
 
   const $statusLine = h('p', { class: `status-line ${s.level}`, 'data-testid': 'detail-status' }, `${s.label} · nächster Termin ${nextDue(p, sp).toLocaleDateString('de-DE')}`);
   const $fertLine = f ? h('p', { class: `status-line fert-line ${f.level}`, 'data-testid': 'detail-fert-status' }, `🌱 ${f.label} · nächstes Düngen ${f.due.toLocaleDateString('de-DE')}`) : null;
-  let $snoozeBtn = null;
+  const $snoozeBtn = h('button', { type: 'button', class: 'btn', 'data-testid': 'detail-snooze', hidden: s.days > 0, onclick: () => snooze(p.uid) }, '🕒 Erde noch feucht (+2 Tage)');
+  const $fertBtn = p.fertilizeInterval ? h('button', { type: 'button', class: 'btn', 'data-testid': 'detail-fertilize', onclick: () => fertilize(p.uid) }, '🌱 Heute gedüngt') : null;
+  const $quickActions = h('div', { class: 'btn-row quick-actions', hidden: s.days > 0 && !$fertBtn }, $snoozeBtn, $fertBtn);
   const syncDetailStatus = (cur) => {
     if (g !== renderGen) return;
     const csp = speciesById.get(cur.speciesId);
     const ns = status(cur, csp);
     $statusLine.className = `status-line ${ns.level}`;
     $statusLine.textContent = `${ns.label} · nächster Termin ${nextDue(cur, csp).toLocaleDateString('de-DE')}`;
-    if ($snoozeBtn) $snoozeBtn.hidden = ns.days > 0;
+    $snoozeBtn.hidden = ns.days > 0;
+    $quickActions.hidden = $snoozeBtn.hidden && !$fertBtn;
     if ($fertLine) {
       const nf = fertilizeStatus(cur);
       if (nf) {
@@ -795,16 +809,10 @@ async function renderDetail(uid, g) {
       }
     }
   };
-  if (s.days <= 0) {
-    $snoozeBtn = h('button', { type: 'button', class: 'btn', 'data-testid': 'detail-snooze', onclick: () => snooze(p.uid, 2, { onDone: syncDetailStatus }) }, '🕒 Erde noch feucht (+2 Tage)');
-  }
   const historyItems = p.history.map((d, idx) => ({ d, idx })).reverse().slice(0, 15);
-  const quickActions = [
-    $snoozeBtn,
-    p.fertilizeInterval ? h('button', { type: 'button', class: 'btn', 'data-testid': 'detail-fertilize', onclick: () => fertilize(p.uid, { onDone: syncDetailStatus }) }, '🌱 Heute gedüngt') : null,
-  ].filter(Boolean);
 
   if (g !== renderGen) return; // a newer view was opened meanwhile
+  activeDetailSync = { uid, sync: syncDetailStatus };
   $main.replaceChildren(
     h('header', { class: 'top' },
       h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
@@ -812,7 +820,7 @@ async function renderDetail(uid, g) {
     $heroWrap,
     $statusLine,
     ...($fertLine ? [$fertLine] : []),
-    ...(quickActions.length ? [h('div', { class: 'btn-row quick-actions' }, ...quickActions)] : []),
+    $quickActions,
     ...(sp ? [h('p', { class: 'care' }, h('strong', {}, `${sp.de} (${sp.latin})`), h('br'), `Licht: ${sp.light}. ${sp.tip}`)] : []),
     h('form', { class: 'form', onsubmit: save },
       h('section', { class: 'panel form-panel' },
