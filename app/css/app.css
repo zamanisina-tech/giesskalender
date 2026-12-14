@@ -910,3 +910,14 @@ select:focus {
 .banner { display: flex; gap: 10px; align-items: center; justify-content: space-between; background: var(--surface);
   border: 1px solid var(--brand); border-radius: 14px; padding: 10px 12px; margin: 0 0 12px; font-size: .95rem; }
 .btn.small { margin: 0; padding: 8px 14px; min-height: 44px; flex: none; width: auto; }
+
+/* own-plant matching (find view, add hint) */
+.find-btn { width: 100%; margin: 0 0 12px; }
+.own-match { background: var(--surface); border: 1px solid var(--brand); border-radius: 14px; padding: 10px 14px; }
+.own-match[hidden] { display: none; }
+.own-match p { margin: 4px 0; }
+.btn-row { display: flex; gap: 8px; flex-wrap: wrap; }
+.btn-row .btn { flex: 1 1 140px; margin: 6px 0 0; }
+.find-results { display: grid; gap: 10px; margin-top: 12px; }
+.card.match { flex-direction: column; padding: 0 12px 12px; }
+.card.match.best { border-color: var(--brand); box-shadow: 0 0 0 2px var(--brand) inset; }
