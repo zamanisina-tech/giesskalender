@@ -47,36 +47,34 @@ def center_crop(image, fraction):
     return image.crop((x, y, width - x, height - y))
 
 
-def variants(image, rng):
-    yield "crop", center_crop(image, rng.uniform(0.60, 0.85))
-    angle = rng.choice((-15, 15))
+def variants(image, crop, angle, brightness):
+    yield "crop", center_crop(image, crop)
     # Drop the blank corners introduced by rotation.
     yield "rotation", center_crop(image.rotate(angle, Image.Resampling.BICUBIC), 0.72)
     yield "mirror", ImageOps.mirror(image)
-    yield "brightness", ImageEnhance.Brightness(image).enhance(rng.uniform(0.7, 1.3))
+    yield "brightness", ImageEnhance.Brightness(image).enhance(brightness)
 
 
 @pytest.mark.skipif(not STARTER_DB.is_file(), reason="Private starter backup is unavailable")
-def test_private_own_plant_benchmark(page, server, tmp_path):
+@pytest.mark.parametrize("start,stop", [(0, 8), (8, 16), (16, 22)])
+def test_private_own_plant_benchmark(page, server, tmp_path, start, stop):
+    # Independent browser contexts bound the resources retained by the Find
+    # view and the model. This measures accuracy rather than session endurance.
     if any(not (FIXTURES / f"{stem}.jpg").is_file() for stem in LABELS):
         pytest.skip("Private fixture photos are unavailable")
     names = fixture_names(json.loads(STARTER_DB.read_text(encoding="utf-8")))
+    rng = random.Random(42)
+    transforms = [(rng.uniform(0.60, 0.85), rng.choice((-15, 15)), rng.uniform(0.7, 1.3)) for _ in names]
     open_app(page, server)
     page.get_by_test_id("open-settings").click()
     page.get_by_test_id("import-input").set_input_files(str(STARTER_DB))
     page.get_by_test_id("find-plant").click()
     file = page.get_by_test_id("find-photo-input")
     candidates = page.get_by_test_id("find-name")
-    rng = random.Random(42)
     counts = Counter()
-    for index, (stem, expected) in enumerate(names.items()):
-        if index and index % 8 == 0:
-            # Start a fresh view and CLIP session periodically, as this measures
-            # matching accuracy rather than prolonged activity in one screen.
-            page.reload()
-            page.get_by_test_id("find-plant").click()
+    for (stem, expected), params in zip(list(names.items())[start:stop], transforms[start:stop]):
         with Image.open(FIXTURES / f"{stem}.jpg") as original:
-            for kind, variant in variants(original.convert("RGB"), rng):
+            for kind, variant in variants(original.convert("RGB"), *params):
                 path = tmp_path / f"{stem}-{kind}.jpg"
                 variant.save(path, quality=85)
                 previous = page.evaluate("document.querySelector('.preview img')?.src ?? null")
@@ -94,8 +92,8 @@ def test_private_own_plant_benchmark(page, server, tmp_path):
                 counts["top3"] += expected in top
                 counts["confident"] += confident
                 counts["correct_confident"] += confident and top[0] == expected
-    print(f"{page.context.browser.browser_type.name} own-plant benchmark: {dict(counts)}")
-    assert counts["total"] == 88
+    print(f"{page.context.browser.browser_type.name} own-plant benchmark [{start}:{stop}]: {dict(counts)}")
+    assert counts["total"] == 4 * (stop - start)
     assert_clean(page, server)
 
 
