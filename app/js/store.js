@@ -1,4 +1,5 @@
 // Local persistence (IndexedDB). All data stays on the device.
+import { stripJpegMetadata } from './jpeg.js';
 
 const DB_NAME = 'pflanzen';
 const DB_VERSION = 1;
@@ -77,7 +78,8 @@ export const MAX_REFS = 12;
 function validVector(v) {
   if (!(Array.isArray(v) || ArrayBuffer.isView(v)) || v.length !== 512) return null;
   const arr = Array.from(v);
-  return arr.every((x) => typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= 1) ? arr : null;
+  if (!arr.every((x) => typeof x === 'number' && Number.isFinite(x) && Math.abs(x) <= 1)) return null;
+  return Math.hypot(...arr) > 0 ? arr : null;
 }
 
 /** All reference embeddings of a plant (main photo first). */
@@ -105,7 +107,14 @@ export function validatePlant(p) {
   const history = Array.isArray(p.history) ? p.history.filter(validDate).slice(-100) : [];
   const embedding = validVector(p.embedding);
   // extra reference embeddings of the same plant (confirmed photos) – newest last, capped
-  const refs = Array.isArray(p.refs) ? p.refs.map(validVector).filter(Boolean).slice(-MAX_REFS) : [];
+  const refs = [];
+  if (Array.isArray(p.refs)) {
+    for (let i = p.refs.length - 1; i >= 0 && refs.length < MAX_REFS; i--) {
+      const ref = validVector(p.refs[i]);
+      if (ref) refs.push(ref);
+    }
+    refs.reverse();
+  }
   const photo = p.photo instanceof Blob && /^image\/(jpeg|png|webp)$/.test(p.photo.type) && p.photo.size < 5e6 ? p.photo : null;
   return {
     uid: p.uid, name, speciesId: p.speciesId ?? null, customInterval: ci, lastWatered: p.lastWatered,
@@ -143,54 +152,95 @@ export async function exportBackup({ full = false } = {}) {
 
 const MAX_PHOTO_BYTES = 3e6;
 
-/** Decode an untrusted base64 photo: must be a JPEG; metadata is stripped by the caller. */
-function decodePhoto(b64) {
-  if (typeof b64 !== 'string' || b64.length > MAX_PHOTO_BYTES * 1.4 || !/^[A-Za-z0-9+/]+=*$/.test(b64)) throw new Error('Ungültiges Foto');
-  const bin = atob(b64);
+/** Decode, sanitize and verify one untrusted JPEG before opening the write transaction. */
+async function decodePhoto(b64) {
+  if (typeof b64 !== 'string' || b64.length > 4 * Math.ceil(MAX_PHOTO_BYTES / 3) ||
+      !/^[A-Za-z0-9+/]+={0,2}$/.test(b64)) throw new Error('Ungültiges Foto');
+  let bin;
+  try { bin = atob(b64); } catch { throw new Error('Ungültiges Foto'); }
+  if (bin.length > MAX_PHOTO_BYTES) throw new Error('Ungültiges Foto');
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8 || bytes[2] !== 0xff) throw new Error('Ungültiges Foto');
-  return bytes;
+  const clean = stripJpegMetadata(bytes);
+  const type = 'image/jpeg';
+  const url = URL.createObjectURL(new Blob([clean], { type }));
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+  } catch {
+    throw new Error('Ungültiges Foto');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+  return { type, bytes: clean.buffer };
+}
+
+function exceedsUtf8Limit(text, limit) {
+  if (text.length > limit) return true;
+  const encoder = new TextEncoder();
+  const buffer = new Uint8Array(4096);
+  let bytes = 0;
+  for (let i = 0; i < text.length && bytes <= limit;) {
+    let end = i + buffer.length;
+    const tail = text.charCodeAt(end - 1);
+    if (tail >= 0xd800 && tail <= 0xdbff) end--;
+    const { read, written } = encoder.encodeInto(text.slice(i, end), buffer);
+    i += read;
+    bytes += written;
+  }
+  return bytes > limit;
 }
 
 /** Backup import – treats the file as untrusted input. Returns number of imported plants. */
-export async function importBackup(text, knownSpecies, { cleanJpeg = (b) => b } = {}) {
+export async function importBackup(text, knownSpecies) {
   if (typeof text !== 'string' || text.length > 60e6) throw new Error('Datei zu groß');
   let data;
   try { data = JSON.parse(text); } catch { throw new Error('Keine gültige Backup-Datei'); }
   if (!data || data.format !== 'pflanzen-backup' || ![1, 2].includes(data.version) || !Array.isArray(data.plants)) {
     throw new Error('Keine gültige Backup-Datei');
   }
-  // plan-only backups stay small; only the full (v2) format may carry photos
-  if (data.version === 1 && new TextEncoder().encode(text).length > 2e6) throw new Error('Datei zu groß');
+  // The text length check is cheap and precedes parsing. Count UTF-8 bytes for non-ASCII input
+  // as well, without allocating an encoded copy of the entire backup.
   const full = data.version === 2;
+  if (exceedsUtf8Limit(text, full ? 60e6 : 2e6)) throw new Error('Datei zu groß');
   if (data.plants.length > 500) throw new Error('Zu viele Einträge');
   const seen = new Set();
   const valid = data.plants.map((p) => {
-    let photo = null;
-    if (full && p.photo != null) photo = new Blob([cleanJpeg(decodePhoto(p.photo))], { type: 'image/jpeg' });
-    const v = validatePlant({ ...p, photo, embedding: full ? p.embedding : null, refs: full ? p.refs : [] });
+    if (!p || typeof p !== 'object') throw new Error('Ungültige Pflanze');
+    const v = validatePlant({
+      uid: p.uid, name: p.name, speciesId: p.speciesId, customInterval: p.customInterval,
+      lastWatered: p.lastWatered, history: p.history, createdAt: p.createdAt,
+      embedding: full ? p.embedding : null, refs: full ? p.refs : [],
+    });
     if (seen.has(v.uid)) throw new Error('Doppelte Pflanzen-ID');
     seen.add(v.uid);
     if (v.speciesId && !knownSpecies.has(v.speciesId)) v.speciesId = null;
     return v;
   });
-  // photo bytes must be read before the transaction (IndexedDB transactions close across awaits)
-  const photoRows = await Promise.all(valid.map(async (p) => (p.photo ? { type: p.photo.type, bytes: await p.photo.arrayBuffer() } : null)));
+  // Decode sequentially to bound peak image memory. All awaits precede the write transaction.
+  for (let i = 0; full && i < valid.length; i++) {
+    const { photo } = data.plants[i];
+    if (photo != null) valid[i].photo = await decodePhoto(photo);
+  }
   if (valid.length) await tx('plants', 'readwrite', (s) => {
-    valid.forEach((p, i) => {
+    for (const p of valid) {
+      if (full) {
+        s.put(p);
+        continue;
+      }
       const get = s.get(p.uid);
       get.onsuccess = () => {
         const existing = get.result;
         const sameSpecies = existing && existing.speciesId === p.speciesId;
         s.put({
           ...p,
-          photo: photoRows[i] ?? existing?.photo ?? null,
-          embedding: p.embedding ?? (sameSpecies ? existing.embedding ?? null : null),
-          refs: p.refs.length ? p.refs : (sameSpecies ? existing.refs ?? [] : []),
+          photo: existing?.photo ?? null,
+          embedding: sameSpecies ? existing.embedding ?? null : null,
+          refs: sameSpecies ? existing.refs ?? [] : [],
         });
       };
-    });
+    }
   });
   return valid.length;
 }

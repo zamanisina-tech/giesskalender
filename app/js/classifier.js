@@ -51,11 +51,7 @@ export function loadClassifier(base = new URL('../', import.meta.url).href) {
         getJSON(new URL('data/prototypes.json', base)).catch(() => ({ labels: [], data: '', dim: 512, scale: 127 })),
       ]);
       const decoded = decodePrototypes(protos);
-      // frozen centering vector (calibration depends on it – it must not drift when the catalog grows)
-      const frozen = await getJSON(new URL('data/match-center.json', base)).catch(() => null);
-      const center = frozen && Array.isArray(frozen.vector) && frozen.vector.length === 512
-        ? Float32Array.from(frozen.vector) : meanVector(decoded.vecs);
-      return { processor, model, text, protos: decoded, center };
+      return { processor, model, text, protos: decoded };
     })();
     ready.catch(() => { ready = null; });
   }
@@ -87,7 +83,7 @@ export async function classify(blob, userRefs = [], embedding = null) {
   const c = await loadClassifier();
   if (!c.protos.labels.length) {
     // a transient failure fetching the prototypes must not disable kNN until the next reload
-    try { c.protos = decodePrototypes(await getJSON(new URL("../data/prototypes.json", import.meta.url))); if (!c.center.some((x) => x !== 0)) c.center = meanVector(c.protos.vecs); } catch { /* text-only */ }
+    try { c.protos = decodePrototypes(await getJSON(new URL("../data/prototypes.json", import.meta.url))); } catch { /* text-only */ }
   }
   const img = embedding || await embedImage(blob);
   return rank(img, c, userRefs);
@@ -119,16 +115,26 @@ export function rank(img, { text, protos }, userRefs = []) {
 export const MATCH_MIN = 0.5;
 export const MATCH_MARGIN = 0.05;
 
-function meanVector(vecs) {
-  if (!vecs.length) return new Float32Array(512);
-  const m = new Float32Array(vecs[0].length);
-  for (const v of vecs) for (let k = 0; k < m.length; k++) m[k] += v[k] / vecs.length;
-  return m;
+let centerPromise;
+
+function loadMatchCenter() {
+  if (!centerPromise) {
+    centerPromise = getJSON(new URL('../data/match-center.json', import.meta.url)).then(({ vector }) => {
+      if (!Array.isArray(vector) || vector.length !== 512 ||
+          !vector.every((x) => Number.isFinite(x) && Math.abs(x) <= 1)) throw new Error('Ungültiger Vergleichsvektor');
+      return Float32Array.from(vector);
+    });
+    centerPromise.catch(() => { centerPromise = undefined; });
+  }
+  return centerPromise;
 }
 
 function centered(v, center) {
-  const out = Float32Array.from(v, (x, k) => x - center[k]);
-  return normalize(out);
+  if (v.length !== center.length) return null;
+  const norm = Math.hypot(...v);
+  if (!norm || !Number.isFinite(norm)) return null;
+  const out = Float32Array.from(v, (x, k) => x / norm - center[k]);
+  return out.some((x) => x !== 0) ? normalize(out) : null;
 }
 
 /**
@@ -137,16 +143,27 @@ function centered(v, center) {
  */
 export function rankOwnPlants(img, plants, center) {
   const q = centered(img, center);
-  const ranked = plants
-    .map((p) => ({ uid: p.uid, score: Math.max(-1, ...p.refs.map((r) => dot(centered(r, center), q))) }))
-    .filter((r) => r.score > -1)
-    .sort((a, b) => b.score - a.score);
+  const ranked = [];
+  if (!q) return { ranked, confident: false };
+  for (const { uid, refs } of plants) {
+    let score = -Infinity;
+    for (const ref of refs) {
+      const r = centered(ref, center);
+      if (r) score = Math.max(score, dot(r, q));
+    }
+    if (score !== -Infinity) ranked.push({ uid, score: Math.max(-1, Math.min(1, score)) });
+  }
+  ranked.sort((a, b) => b.score - a.score);
   const [first, second] = ranked;
   const confident = !!first && first.score >= MATCH_MIN && first.score - (second ? second.score : -1) >= MATCH_MARGIN;
   return { ranked, confident };
 }
 
 export async function matchOwnPlants(img, plants) {
-  const { center } = await loadClassifier();
-  return rankOwnPlants(img, plants, center);
+  // A transient fetch error can be retried. Raw cosine still provides suggestions,
+  // but confidence thresholds were calibrated only with the frozen center.
+  const center = await loadMatchCenter().catch(() => null);
+  if (center) return rankOwnPlants(img, plants, center);
+  const { ranked } = rankOwnPlants(img, plants, new Float32Array(512));
+  return { ranked, confident: false };
 }
