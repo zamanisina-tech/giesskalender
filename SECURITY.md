@@ -25,7 +25,7 @@ sie einen API-Key im Browser und das Hochladen privater Wohnungsfotos erfordert 
 | 3 | Datenabfluss an Dritte | Kein CDN, kein Tracking; Modell & Runtime self-hosted, `allowRemoteModels=false`; `connect-src 'self'` | `assert_clean()` in allen E2E-Tests: keine Fremd-Requests |
 | 4 | Standort-Leak über Foto-EXIF (GPS) | Foto wird über Canvas neu kodiert, zusätzlich alle APP1–APP15/COM-Segmente entfernt (WebKit schreibt eigenes EXIF) | `test_photo_recognition_creates_schedule` prüft: kein `Exif` im gespeicherten JPEG |
 | 5 | Kalender-Injection (.ics) | RFC-5545-Escaping von `\ ; , \n`, Steuerzeichen entfernt, Zeilenfaltung, UID auf `[A-Za-z0-9-]` beschränkt | `test_ics_valid_escaped_and_folded` (Name mit `\nBEGIN:VEVENT…`) |
-| 6 | Bösartiger Backup-Import | Größenlimit 2 MB, Formatprüfung, Schema-Validierung je Feld (UID-Regex, Datum, Intervall 1–90, Länge), unbekannte Arten verworfen; Objekte werden neu aufgebaut (kein Prototype-Pollution) | `test_backup_roundtrip_and_malicious_import` (Pfad-Traversal-UID, Intervall 99999, `javascript:`-Datum, `__proto__`) |
+| 6 | Bösartiger Backup-Import | Plan-Backup (v1) max. 2 MB, Backup mit Fotos (v2) max. 60 MB; Fotos nur als gültiges 8-Bit-JPEG (≤ 3 MB, ≤ 4096 px/Achse), Metadaten werden entfernt; Vektoren normalisiert, Formatprüfung, Schema-Validierung je Feld (UID-Regex, Datum, Intervall 1–90, Länge), unbekannte Arten verworfen; Objekte werden neu aufgebaut (kein Prototype-Pollution) | `test_backup_roundtrip_and_malicious_import` (Pfad-Traversal-UID, Intervall 99999, `javascript:`-Datum, `__proto__`) |
 | 7 | Clickjacking | GitHub Pages kann keine Header setzen → App verweigert Start im Frame (`top !== self`) | Code-Review |
 | 8 | Supply Chain (Laufzeit) | transformers.js 3.0.2 + CLIP-Modell auf feste Version/Commit-SHA gepinnt, **SHA-256-Lockfile** (`tools/vendor.lock.json`), Abbruch bei Abweichung | `fetch_vendor.py` (läuft auch in CI) |
 | 9 | Supply Chain (CI) | GitHub Actions auf Commit-SHAs gepinnt, `permissions: contents: read`, `persist-credentials: false`, nur `app/` wird veröffentlicht | `.github/workflows/pages.yml` |
@@ -62,3 +62,17 @@ Offen (mittel): Gießen/Rückgängig/Bearbeiten/Löschen lesen und schreiben in 
 bei gleichzeitigen Aktionen auf derselben Pflanze kann die ältere gewinnen (Doppeltipp auf „Gegossen“
 ist abgefangen). Nicht verifiziert: Import und Aktualisieren der Kalenderserien in Apple Kalender
 auf einem echten iPhone.
+
+## Nachtrag: Eigene Pflanzen-Datenbank (Foto-Wiedererkennung)
+
+Neue Eingaben: Vergleichsfotos und Backup v2 mit Fotos. Review durch Codex; behoben: JPEG-Prüfung
+(Rahmen, Abmessungen, dekodierbar, alle Metadaten entfernt), UTF-8-Größenlimits, Vektor-Validierung,
+Wiederherstellung exakt nach Backup-Stand, stabiler (eingefrorener) Vergleichsvektor. Behoben in der App:
+alle Änderungen an einer Pflanze laufen als ein einziger Lese-Schreib-Vorgang (kein Datenverlust durch
+veraltete Formulare, Rückgängig überschreibt keine späteren Änderungen), keine Doppel-Bestätigungen,
+keine doppelt angelegten Pflanzen, alte Ergebnisse verfallen beim nächsten Foto.
+
+Offen (mittel/niedrig): Bildabmessungen werden erst nach dem Dekodieren begrenzt (sehr große Bilder
+können auf alten iPhones Speicher kosten); überlappende Importe; Objekt-URLs werden erst beim nächsten
+Bildschirmwechsel freigegeben; Fokus-Markierung der Foto-Knöpfe bei Tastaturbedienung.
+Die Startdatenbank mit Fotos der Wohnung liegt bewusst nicht im (öffentlichen) Repository.

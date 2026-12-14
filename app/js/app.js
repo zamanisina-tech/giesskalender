@@ -125,15 +125,26 @@ async function water(uid) {
 }
 
 async function waterOnce(uid) {
-  const p = await store.getPlant(uid);
-  const prev = { lastWatered: p.lastWatered, history: [...p.history] };
-  p.lastWatered = today();
-  p.history = [...p.history, p.lastWatered];
-  await store.putPlant(p);
+  const day = today();
+  let prevLast = null;
+  const p = await store.updatePlant(uid, (d) => {
+    prevLast = d.lastWatered;
+    d.lastWatered = day;
+    d.history.push(day);
+  });
+  if (!p) return go(view); // deleted meanwhile
   await store.setKV('calendarStale', true);
   toast(`${p.name} gegossen ✓`, {
     label: 'Rückgängig',
-    fn: async () => { Object.assign(p, prev); await store.putPlant(p); go(view); },
+    // undo only the watering it belongs to – never overwrite later changes
+    fn: async () => {
+      await store.updatePlant(uid, (d) => {
+        if (d.lastWatered !== day || d.history[d.history.length - 1] !== day) return false;
+        d.history.pop();
+        d.lastWatered = prevLast;
+      });
+      go(view);
+    },
   });
   go(view);
 }
@@ -162,7 +173,7 @@ async function normalizePhoto(file) {
 }
 
 async function renderAdd(g) {
-  const state = { photo: null, embedding: null, speciesId: null, suggestions: [], selection: 0 };
+  const state = { photo: null, embedding: null, speciesId: null, suggestions: [], selection: 0, pending: false, manual: false };
   const $preview = h('div', { class: 'preview' },
     h('label', { for: 'photo', class: 'ph big photo-drop' },
       h('span', { class: 'photo-drop-icon', 'aria-hidden': 'true' }, '📷'),
@@ -171,7 +182,7 @@ async function renderAdd(g) {
   const $photoBtn = h('label', { for: 'photo', class: 'btn photo-btn' }, '📷 Foto aufnehmen oder auswählen');
   const $status = h('p', { class: 'hint recognition-status', 'data-testid': 'recognition-status', 'aria-live': 'polite' });
   const $suggest = h('div', { class: 'suggest', 'data-testid': 'suggestions' });
-  const $select = h('select', { 'data-testid': 'species-select', onchange: () => pick($select.value || null) },
+  const $select = h('select', { 'data-testid': 'species-select', onchange: () => { state.manual = true; pick($select.value || null); } },
     h('option', { value: '' }, 'Art manuell wählen …'),
     [...species].sort((a, b) => a.de.localeCompare(b.de, 'de')).map((s) => h('option', { value: s.id }, `${s.de} – ${s.latin}`)));
   const $name = h('input', { type: 'text', maxlength: 60, required: true, 'data-testid': 'name', autocomplete: 'off', placeholder: 'z. B. Ufopflanze Wohnzimmer' });
@@ -198,13 +209,15 @@ async function renderAdd(g) {
 
   const $file = h('input', { type: 'file', accept: 'image/*', class: 'visually-hidden', id: 'photo', 'data-testid': 'photo-input' });
   const $own = h('div', { class: 'own-match', 'data-testid': 'own-match', hidden: true });
-  $file.addEventListener('change', () => processFile($file.files[0]));
+  $file.addEventListener('change', () => processFile($file.files[0]).finally(() => { state.pending = false; }));
   async function processFile(file) {
     if (!file) return;
     $own.hidden = true;
     // Each selection gets an id; results of an older selection are discarded (no mixed photo/species/embedding).
     const sel = ++state.selection;
     state.photo = null; state.embedding = null; state.suggestions = [];
+    state.pending = true;
+    $suggest.replaceChildren(); // stale suggestions of the previous photo
     let photo;
     try {
       photo = await normalizePhoto(file);
@@ -229,8 +242,8 @@ async function renderAdd(g) {
         $own.replaceChildren(
           h('p', {}, h('strong', {}, `Sieht aus wie deine Pflanze „${best.name}“`), ` (${pct(match.ranked[0].score)} Übereinstimmung) – die ist schon gespeichert.`),
           h('div', { class: 'btn-row' },
-            h('button', { type: 'button', class: 'btn primary', 'data-testid': 'own-match-water', onclick: async () => { await confirmOwn(best.uid, embedding, true); go({ name: 'list' }); } }, '💧 Ja – gerade gegossen'),
-            h('button', { type: 'button', class: 'btn', 'data-testid': 'own-match-open', onclick: async () => { await confirmOwn(best.uid, embedding, false); go({ name: 'detail', uid: best.uid }); } }, 'Ja – öffnen')),
+            h('button', { type: 'button', class: 'btn primary', 'data-testid': 'own-match-water', onclick: async () => { if (await confirmOwn(best.uid, embedding, true)) go({ name: 'list' }); } }, '💧 Ja – gerade gegossen'),
+            h('button', { type: 'button', class: 'btn', 'data-testid': 'own-match-open', onclick: async () => { if (await confirmOwn(best.uid, embedding, false)) go({ name: 'detail', uid: best.uid }); } }, 'Ja – öffnen')),
           h('p', { class: 'hint' }, 'Sonst unten als neue Pflanze speichern.'));
         $own.hidden = false;
       }
@@ -246,7 +259,8 @@ async function renderAdd(g) {
           h('span', { class: 'chip-name' }, sp.de),
           h('span', { class: 'chip-score' }, `${Math.round(r.score * 100)} %`));
       }));
-      pick(state.suggestions[0].id);
+      if (!state.manual) pick(state.suggestions[0].id); // never override a species the user chose
+      else for (const b of $suggest.querySelectorAll('button')) b.classList.toggle('active', b.dataset.id === state.speciesId);
     } catch (e) {
       console.error(e);
       if (sel !== state.selection) return;
@@ -255,8 +269,12 @@ async function renderAdd(g) {
     }
   }
 
+  let saving = false;
   const save = async (ev) => {
     ev.preventDefault();
+    if (state.pending) return toast('Foto wird noch erkannt – einen Moment …');
+    if (saving) return; // no double submit → no duplicate plants
+    saving = true;
     try {
       const sp = speciesById.get(state.speciesId);
       const iv = Number($interval.value);
@@ -276,7 +294,7 @@ async function renderAdd(g) {
       const s = status(plant, sp);
       toast(`${plant.name} gespeichert – ${s.label}`);
       go({ name: 'list' });
-    } catch (e) { toast(e.message); }
+    } catch (e) { toast(e.message); } finally { saving = false; }
   };
 
   if (g !== renderGen) return; // a newer view was opened meanwhile
@@ -296,7 +314,7 @@ async function renderAdd(g) {
         h('label', {}, 'Zuletzt gegossen', $last)),
       h('button', { type: 'submit', class: 'btn primary', 'data-testid': 'save' }, 'Speichern')),
   );
-  if (view.file) processFile(view.file);
+  if (view.file) processFile(view.file).finally(() => { state.pending = false; });
 }
 
 // ---------- own plant database: "which of my plants is this?" ----------
@@ -309,17 +327,27 @@ async function ownMatch(embedding, plants) {
 }
 
 /** User confirmed that a photo shows plant `uid`: keep it as an extra reference (learning) and optionally water. */
+let confirming = false;
 async function confirmOwn(uid, embedding, watered) {
-  const p = await store.getPlant(uid);
-  if (!p) return;
-  p.refs = [...(p.refs || []), Array.from(embedding)].slice(-store.MAX_REFS);
-  if (watered) {
-    p.lastWatered = today();
-    p.history = [...p.history, p.lastWatered];
-    await store.setKV('calendarStale', true);
+  if (confirming) return false; // one confirmation at a time (double taps, several result buttons)
+  confirming = true;
+  try {
+    const p = await store.updatePlant(uid, (d) => {
+      d.refs = [...d.refs, Array.from(embedding)].slice(-store.MAX_REFS);
+      if (watered) { d.lastWatered = today(); d.history.push(d.lastWatered); }
+    });
+    if (!p) { toast('Diese Pflanze gibt es nicht mehr.'); return false; }
+    if (watered) {
+      await store.setKV('calendarStale', true);
+      toast(`${p.name} gegossen ✓`);
+    }
+    return true;
+  } catch (e) {
+    toast('Speichern fehlgeschlagen: ' + e.message);
+    return false;
+  } finally {
+    confirming = false;
   }
-  await store.putPlant(p);
-  if (watered) toast(`${p.name} gegossen ✓`);
 }
 
 async function renderFind(g) {
@@ -339,6 +367,7 @@ async function renderFind(g) {
     const file = $file.files[0];
     if (!file) return;
     const mine = ++sel;
+    $results.replaceChildren(); // old candidates must not act on the new photo
     let photo;
     try { photo = await normalizePhoto(file); } catch (e) { $status.textContent = e.message; return; }
     if (mine !== sel) return;
@@ -368,8 +397,8 @@ async function renderFind(g) {
               h('small', { class: 'species' }, sp ? sp.de : 'Unbekannte Art'),
               h('span', { class: 'status' }, `Übereinstimmung ${pct(r.score)} · ${status(p, sp).label}`))),
           h('div', { class: 'btn-row' },
-            h('button', { type: 'button', class: 'btn primary', 'data-testid': 'find-water', onclick: async () => { await confirmOwn(p.uid, embedding, true); go({ name: 'list' }); } }, '💧 Gegossen'),
-            h('button', { type: 'button', class: 'btn', 'data-testid': 'find-open', onclick: async () => { await confirmOwn(p.uid, embedding, false); go({ name: 'detail', uid: p.uid }); } }, 'Öffnen')));
+            h('button', { type: 'button', class: 'btn primary', 'data-testid': 'find-water', onclick: async () => { if (await confirmOwn(p.uid, embedding, true)) go({ name: 'list' }); } }, '💧 Gegossen'),
+            h('button', { type: 'button', class: 'btn', 'data-testid': 'find-open', onclick: async () => { if (await confirmOwn(p.uid, embedding, false)) go({ name: 'detail', uid: p.uid }); } }, 'Öffnen')));
       }), h('button', { type: 'button', class: 'btn', 'data-testid': 'find-new', onclick: () => go({ name: 'add', file: photo }) }, 'Keine davon – als neue Pflanze anlegen'));
     } catch (e) {
       console.error(e);
@@ -419,9 +448,11 @@ async function renderDetail(uid, g) {
       const photo = await normalizePhoto(f);
       const { embedImage } = await import('./classifier.js');
       const emb = Array.from(await embedImage(photo));
-      const cur = await store.getPlant(uid);
-      if (!cur.photo) { cur.photo = photo; cur.embedding = emb; } else cur.refs = [...(cur.refs || []), emb].slice(-store.MAX_REFS);
-      await store.putPlant(cur);
+      const hadPhoto = !!(await store.getPlant(uid))?.photo;
+      const cur = await store.updatePlant(uid, (d) => {
+        if (!hadPhoto && !d.embedding) d.embedding = emb; else d.refs = [...d.refs, emb].slice(-store.MAX_REFS);
+      }, hadPhoto ? {} : { photo });
+      if (!cur) throw new Error('Pflanze wurde gelöscht');
       $refInfo.textContent = `Vergleichsfotos: ${store.plantRefs(cur).length} – gespeichert ✓`;
     } catch (e) { $refInfo.textContent = 'Foto konnte nicht gelernt werden: ' + e.message; }
   });
@@ -430,12 +461,15 @@ async function renderDetail(uid, g) {
     const nsp = speciesById.get($species.value) || null;
     const iv = Number($interval.value);
     const seasonal = nsp ? (isWinter(new Date()) ? nsp.winter : nsp.summer) : null;
-    p.name = $name.value;
-    p.speciesId = nsp ? nsp.id : null;
-    p.customInterval = iv === seasonal ? null : iv;
-    p.lastWatered = $last.value || p.lastWatered;
     try {
-      await store.putPlant(p);
+      // write only the form fields onto the CURRENT row (photos/references learned meanwhile stay)
+      const saved = await store.updatePlant(uid, (d) => {
+        d.name = $name.value;
+        d.speciesId = nsp ? nsp.id : null;
+        d.customInterval = iv === seasonal ? null : iv;
+        d.lastWatered = $last.value || d.lastWatered;
+      });
+      if (!saved) throw new Error('Diese Pflanze gibt es nicht mehr.');
       await store.setKV('calendarStale', true);
       toast('Gespeichert');
       go({ name: 'list' });

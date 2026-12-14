@@ -144,3 +144,31 @@ def test_full_backup_roundtrip_and_hostile_photos(page, server, tmp_path):
         embedding: Array(512).fill(5), refs: [Array(512).fill(0.01), Array(3).fill(0)]})""")
     assert bogus["embedding"] is None and len(bogus["refs"]) == 1
     assert_clean(page, server)
+
+
+def test_detail_save_keeps_photo_learned_meanwhile(page, server):
+    """Regression (Codex, high): learning a photo in the detail view and then pressing Save must not erase it."""
+    open_app(page, server)
+    add_plant(page, species="pilea", last="2026-12-14")  # plant without photo
+    card(page, "Ufopflanze").locator(".card-main").click()
+    page.get_by_test_id("detail-add-photo").set_input_files(str(FIXTURES / "IMG_8867.jpg"))
+    expect(page.get_by_test_id("detail-refs")).to_contain_text("gespeichert", timeout=MODEL_TIMEOUT)
+    page.get_by_test_id("detail-name").fill("Ufopflanze Fenster")
+    page.get_by_test_id("detail-save").click()
+    c = card(page, "Ufopflanze Fenster")
+    expect(c.locator("img")).to_have_count(1)
+    emb = page.evaluate("async () => (await window.__app.store.listPlants())[0].embedding?.length")
+    assert emb == 512
+    assert_clean(page, server)
+
+
+def test_undo_does_not_overwrite_later_changes(page, server):
+    open_app(page, server)
+    add_plant(page, species="pilea", last="2026-12-01")
+    card(page, "Ufopflanze").get_by_test_id("water").click()
+    expect(page.get_by_role("button", name="Rückgängig")).to_be_visible()
+    # meanwhile the plant gets renamed
+    page.evaluate("async () => { const [p] = await window.__app.store.listPlants(); await window.__app.store.updatePlant(p.uid, d => { d.name = 'Ufo neu'; }); }")
+    page.get_by_role("button", name="Rückgängig").click()
+    expect(card(page, "Ufo neu").get_by_test_id("plant-status")).to_have_text("überfällig seit 1 Tag")
+    assert_clean(page, server)

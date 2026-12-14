@@ -61,6 +61,44 @@ export const putPlant = async (p) => {
   return v;
 };
 export const deletePlant = (uid) => tx('plants', 'readwrite', (s) => s.delete(uid));
+
+/**
+ * Read-modify-write of ONE plant inside a single readwrite transaction, so concurrent actions
+ * (water, undo, learn a photo, save the detail form) never overwrite each other with stale copies.
+ * `mutate(draft)` edits plain fields (not the photo) and may return false to skip.
+ * `photo` (Blob) replaces the photo. Returns the saved plant (with Blob photo) or null if the
+ * plant no longer exists (deleted meanwhile) or the mutation was skipped.
+ */
+export async function updatePlant(uid, mutate, { photo } = {}) {
+  const photoRow = photo ? { type: photo.type, bytes: await photo.arrayBuffer() } : undefined;
+  let saved = null;
+  let failure = null;
+  try {
+    await tx('plants', 'readwrite', (s) => {
+      const get = s.get(uid);
+      get.onsuccess = () => {
+        try {
+          const raw = get.result;
+          if (!raw) return;
+          const draft = { ...raw, history: [...(raw.history || [])], refs: [...(raw.refs || [])] };
+          delete draft.photo;
+          if (mutate(draft) === false) return;
+          const v = validatePlant({ ...draft, uid: raw.uid, photo: null });
+          const row = { ...v, photo: photoRow !== undefined ? photoRow : raw.photo ?? null };
+          s.put(row);
+          saved = hydrate(row);
+        } catch (e) {
+          failure = e;
+          s.transaction.abort();
+        }
+      };
+      return get;
+    });
+  } catch (e) {
+    throw failure || e;
+  }
+  return saved;
+}
 export const getKV = (k, def = null) => tx('kv', 'readonly', (s) => s.get(k)).then((v) => (v === undefined ? def : v));
 export const setKV = (k, v) => tx('kv', 'readwrite', (s) => s.put(v, k));
 
