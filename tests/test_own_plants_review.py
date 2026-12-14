@@ -56,7 +56,7 @@ def variants(image, crop, angle, brightness):
 
 
 @pytest.mark.skipif(not STARTER_DB.is_file(), reason="Private starter backup is unavailable")
-@pytest.mark.parametrize("start,stop", [(0, 8), (8, 16), (16, 22)])
+@pytest.mark.parametrize("start,stop", [(0, 4), (4, 8), (8, 12), (12, 16), (16, 20), (20, 22)])
 def test_private_own_plant_benchmark(page, server, tmp_path, start, stop):
     # Independent browser contexts bound the resources retained by the Find
     # view and the model. This measures accuracy rather than session endurance.
@@ -73,6 +73,9 @@ def test_private_own_plant_benchmark(page, server, tmp_path, start, stop):
     candidates = page.get_by_test_id("find-name")
     counts = Counter()
     for (stem, expected), params in zip(list(names.items())[start:stop], transforms[start:stop]):
+        if counts["total"]:
+            page.get_by_role("button", name="Zurück").click()
+            page.get_by_test_id("find-plant").click()
         with Image.open(FIXTURES / f"{stem}.jpg") as original:
             for kind, variant in variants(original.convert("RGB"), *params):
                 path = tmp_path / f"{stem}-{kind}.jpg"
