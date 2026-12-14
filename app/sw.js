@@ -1,5 +1,5 @@
 // Service worker: offline app shell + notification clicks. Same-origin only.
-const VERSION = 'v7';
+const VERSION = 'v8';
 // Bump together with tools/fetch_vendor.py when the model or runtime changes (stale-model guard).
 const ASSET_VERSION = 'tjs-3.0.2+clip-b16-342fdf2';
 const SHELL = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/store.js', 'js/schedule.js', 'js/classifier.js', 'js/reminders.js', 'js/jpeg.js',

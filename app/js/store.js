@@ -142,9 +142,24 @@ export function validatePlant(p) {
   if (typeof p.uid !== 'string' || !UID_RE.test(p.uid)) throw new Error('Ungültige ID');
   if (p.speciesId != null && (typeof p.speciesId !== 'string' || !SPECIES_RE.test(p.speciesId))) throw new Error('Ungültige Art');
   if (!validDate(p.lastWatered)) throw new Error('Ungültiges Datum');
-  if (p.customInterval != null && typeof p.customInterval !== 'number') throw new Error('Intervall muss eine Zahl sein');
+  if (p.customInterval != null && (typeof p.customInterval !== 'number' || !Number.isFinite(p.customInterval))) throw new Error('Intervall muss eine Zahl sein');
   const ci = p.customInterval == null ? null : Math.round(p.customInterval);
   if (ci !== null && !(ci >= 1 && ci <= 90)) throw new Error('Intervall muss zwischen 1 und 90 Tagen liegen');
+  if (p.room != null && typeof p.room !== 'string') throw new Error('Ungültiger Standort');
+  const room = typeof p.room === 'string' ? (p.room.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 40) || null) : null;
+  if (p.notes != null && typeof p.notes !== 'string') throw new Error('Ungültige Notiz');
+  const notes = typeof p.notes === 'string'
+    ? p.notes.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '').trim().slice(0, 500)
+    : '';
+  if (p.snoozeUntil != null && !validDate(p.snoozeUntil)) throw new Error('Ungültiges Verschiebedatum');
+  const snoozeUntil = p.snoozeUntil ?? null;
+  if (p.fertilizeInterval != null && (typeof p.fertilizeInterval !== 'number' || !Number.isFinite(p.fertilizeInterval))) {
+    throw new Error('Dünge-Intervall muss eine Zahl sein');
+  }
+  const fi = p.fertilizeInterval == null ? null : Math.round(p.fertilizeInterval);
+  if (fi !== null && !(fi >= 7 && fi <= 180)) throw new Error('Dünge-Intervall muss zwischen 7 und 180 Tagen liegen');
+  if (p.lastFertilized != null && !validDate(p.lastFertilized)) throw new Error('Ungültiges Düngedatum');
+  const lastFertilized = p.lastFertilized ?? null;
   const history = Array.isArray(p.history) ? p.history.filter(validDate).slice(-100) : [];
   const embedding = validVector(p.embedding);
   // extra reference embeddings of the same plant (confirmed photos) – newest last, capped
@@ -159,6 +174,7 @@ export function validatePlant(p) {
   const photo = p.photo instanceof Blob && /^image\/(jpeg|png|webp)$/.test(p.photo.type) && p.photo.size < 5e6 ? p.photo : null;
   return {
     uid: p.uid, name, speciesId: p.speciesId ?? null, customInterval: ci, lastWatered: p.lastWatered,
+    room, notes, snoozeUntil, fertilizeInterval: fi, lastFertilized,
     history, embedding, refs, photo, createdAt: typeof p.createdAt === 'string' ? p.createdAt.slice(0, 30) : new Date().toISOString(),
   };
 }
@@ -233,8 +249,20 @@ function exceedsUtf8Limit(text, limit) {
   return bytes > limit;
 }
 
-/** Backup import – treats the file as untrusted input. Returns number of imported plants. */
-export async function importBackup(text, knownSpecies) {
+/** Backup import – treats the file as untrusted input. Serialized to prevent overlapping imports. */
+let importChain = Promise.resolve();
+
+export function importBackup(text, knownSpecies) {
+  const run = () => {
+    const work = () => importBackupOnce(text, knownSpecies);
+    return navigator.locks ? navigator.locks.request('giesskalender-import', work) : work();
+  };
+  const next = importChain.then(run, run);
+  importChain = next.catch(() => {});
+  return next;
+}
+
+async function importBackupOnce(text, knownSpecies) {
   if (typeof text !== 'string' || text.length > 60e6) throw new Error('Datei zu groß');
   let data;
   try { data = JSON.parse(text); } catch { throw new Error('Keine gültige Backup-Datei'); }
@@ -252,6 +280,8 @@ export async function importBackup(text, knownSpecies) {
     const v = validatePlant({
       uid: p.uid, name: p.name, speciesId: p.speciesId, customInterval: p.customInterval,
       lastWatered: p.lastWatered, history: p.history, createdAt: p.createdAt,
+      room: p.room, notes: p.notes, snoozeUntil: p.snoozeUntil,
+      fertilizeInterval: p.fertilizeInterval, lastFertilized: p.lastFertilized,
       embedding: full ? p.embedding : null, refs: full ? p.refs : [],
     });
     if (seen.has(v.uid)) throw new Error('Doppelte Pflanzen-ID');

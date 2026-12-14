@@ -42,9 +42,35 @@ export function parseDate(s) {
   return startOfDay(date);
 }
 
-export function nextDue(plant, species) {
+export function clampFertilize(n) {
+  const v = Math.round(Number(n));
+  return Number.isFinite(v) ? Math.min(Math.max(v, 7), 180) : 28;
+}
+
+export function baseDue(plant, species) {
   const last = parseDate(plant.lastWatered);
   return startOfDay(addDays(last, intervalFor(plant, species, last)));
+}
+
+export function isSnoozed(plant, species) {
+  if (!plant.snoozeUntil) return false;
+  return parseDate(plant.snoozeUntil) > baseDue(plant, species);
+}
+
+export function nextDue(plant, species) {
+  const base = baseDue(plant, species);
+  if (plant.snoozeUntil) {
+    const snooze = parseDate(plant.snoozeUntil);
+    if (snooze > base) return snooze;
+  }
+  return base;
+}
+
+export function snoozeTarget(plant, species, now = new Date(), extraDays = 2) {
+  const due = nextDue(plant, species);
+  const today = startOfDay(now);
+  const anchor = due > today ? due : today;
+  return addDays(anchor, extraDays);
 }
 
 function calendarDay(value) {
@@ -60,13 +86,28 @@ export function daysUntil(date, now = new Date()) {
 
 export function status(plant, species, now = new Date()) {
   const days = daysUntil(nextDue(plant, species), now);
+  const snoozed = isSnoozed(plant, species);
   let label;
   if (days < 0) label = `überfällig seit ${-days} ${-days === 1 ? 'Tag' : 'Tagen'}`;
   else if (days === 0) label = 'heute gießen';
-  else if (days === 1) label = 'morgen gießen';
-  else label = `in ${days} Tagen gießen`;
+  else if (days === 1) label = snoozed ? 'morgen gießen (verschoben)' : 'morgen gießen';
+  else label = snoozed ? `in ${days} Tagen gießen (verschoben)` : `in ${days} Tagen gießen`;
   const level = days < 0 ? 'overdue' : days === 0 ? 'due' : days <= 2 ? 'soon' : 'ok';
   return { days, label, level };
+}
+
+export function fertilizeStatus(plant, now = new Date()) {
+  if (!plant.fertilizeInterval) return null;
+  const iv = clampFertilize(plant.fertilizeInterval);
+  const due = plant.lastFertilized ? startOfDay(addDays(parseDate(plant.lastFertilized), iv)) : startOfDay(now);
+  const days = daysUntil(due, now);
+  let label;
+  if (days < 0) label = `Düngen überfällig (${-days} ${-days === 1 ? 'Tag' : 'Tage'})`;
+  else if (days === 0) label = 'heute düngen';
+  else if (days === 1) label = 'morgen düngen';
+  else label = `in ${days} Tagen düngen`;
+  const level = days < 0 ? 'overdue' : days === 0 ? 'due' : days <= 3 ? 'soon' : 'ok';
+  return { days, due, label, level };
 }
 
 /** Due dates from the next due date (or today, if overdue) up to `horizonDays` ahead. */
@@ -158,6 +199,11 @@ export function buildICS(entries, { hour = 9, minute = 0, now = new Date(), remo
     const base = uidSafe(plant.uid);
     const r = runs(upcoming(plant, species, now, 365, earliest)).slice(0, MAX_RUNS);
     const care = species ? `${species.de} (${species.latin}). ${species.tip}` : '';
+    const extra = [
+      plant.room ? `Standort: ${plant.room}.` : '',
+      plant.notes ? `Notiz: ${plant.notes.replace(/\n+/g, ' ')}.` : '',
+    ].filter(Boolean).join(' ');
+    const desc = [ `Zeit, ${plant.name} zu gießen.`, extra, care ].filter(Boolean).join(' ');
     r.forEach((run, i) => {
       L.push('BEGIN:VEVENT',
         `UID:${base}-${i}@pflanzen-giesskalender`,
@@ -167,7 +213,7 @@ export function buildICS(entries, { hour = 9, minute = 0, now = new Date(), remo
         'DURATION:PT15M',
         ...(run.count > 1 ? [`RRULE:FREQ=DAILY;INTERVAL=${run.interval};COUNT=${run.count}`] : []),
         icsFold(`SUMMARY:${icsEscape(`💧 ${plant.name} gießen`)}`),
-        icsFold(`DESCRIPTION:${icsEscape(`Zeit, ${plant.name} zu gießen. ${care}`)}`),
+        icsFold(`DESCRIPTION:${icsEscape(desc)}`),
         'TRANSP:TRANSPARENT',
         'BEGIN:VALARM', 'ACTION:DISPLAY', icsFold(`DESCRIPTION:${icsEscape(`${plant.name} gießen`)}`), 'TRIGGER:PT0M', 'END:VALARM',
         'END:VEVENT');
@@ -180,4 +226,50 @@ export function buildICS(entries, { hour = 9, minute = 0, now = new Date(), remo
   }
   L.push('END:VCALENDAR');
   return L.join('\r\n') + '\r\n';
+}
+
+const isoLocal = (d) => `${pad(d.getFullYear(), 4)}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+
+/**
+ * Builds a shareable watering schedule for the next `days` days (for vacation sitters).
+ * Returns { days: [{ iso, date, entries: [{ plant, species, overdue }] }], text }.
+ */
+export function buildVacationPlan(entries, { days = 14, now = new Date() } = {}) {
+  const today = startOfDay(now);
+  const horizon = Math.max(1, Math.min(60, Math.round(Number(days) || 14)));
+  const end = addDays(today, horizon);
+  const byDay = new Map();
+  for (const { plant, species } of entries) {
+    const overdueNow = daysUntil(nextDue(plant, species), now) < 0;
+    const dates = upcoming(plant, species, now, horizon, today);
+    dates.forEach((d, idx) => {
+      const iso = isoLocal(d);
+      if (!byDay.has(iso)) byDay.set(iso, { iso, date: d, entries: [] });
+      byDay.get(iso).entries.push({ plant, species, overdue: idx === 0 && overdueNow });
+    });
+  }
+  const grouped = [...byDay.values()].sort((a, b) => a.iso.localeCompare(b.iso));
+  for (const g of grouped) {
+    g.entries.sort((a, b) => (a.plant.room || '\uffff').localeCompare(b.plant.room || '\uffff', 'de')
+      || a.plant.name.localeCompare(b.plant.name, 'de'));
+  }
+  const fmt = (d) => d.toLocaleDateString('de-DE', { weekday: 'short', day: '2-digit', month: '2-digit' });
+  const fmtNum = (d) => d.toLocaleDateString('de-DE', { day: '2-digit', month: '2-digit' });
+  const lines = [`🌿 Gießplan für die nächsten ${horizon} Tage (${fmtNum(today)} – ${fmtNum(end)})`];
+  if (!grouped.length) {
+    lines.push('', `In den nächsten ${horizon} Tagen muss keine Pflanze gegossen werden.`);
+  } else {
+    const todayIso = isoLocal(today);
+    for (const g of grouped) {
+      const tag = g.iso === todayIso ? ' (heute)' : '';
+      lines.push('', `${fmt(g.date)}${tag}:`);
+      for (const { plant, overdue } of g.entries) {
+        const room = plant.room ? ` [${plant.room}]` : '';
+        const over = overdue ? ' (überfällig)' : '';
+        const note = plant.notes ? ` – ${plant.notes.replace(/\n+/g, ' ')}` : '';
+        lines.push(`• ${plant.name}${room}${over}${note}`);
+      }
+    }
+  }
+  return { days: grouped, text: lines.join('\n') };
 }

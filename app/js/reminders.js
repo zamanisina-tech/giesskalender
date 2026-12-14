@@ -2,7 +2,7 @@
 // when it is closed. iOS gives web apps no scheduled local notifications without a push server,
 // so the calendar alarm is the reliable channel; this module keeps both in sync.
 import * as store from './store.js';
-import { status, buildICS } from './schedule.js';
+import { status, buildICS, daysUntil, parseDate } from './schedule.js';
 
 let ctx = { speciesById: new Map(), toast: () => {}, download: () => {} };
 
@@ -120,4 +120,53 @@ export async function calendarBanner(h) {
   return h('div', { class: 'banner', role: 'status', 'data-testid': 'calendar-banner' },
     h('span', {}, text),
     h('button', { class: 'btn small', 'data-testid': 'banner-export', onclick: exportCalendar }, exported ? 'Aktualisieren' : 'Einrichten'));
+}
+
+const BACKUP_REMIND_DAYS = 60;
+const FIRST_BACKUP_REMIND_DAYS = 14;
+const BACKUP_DISMISS_DAYS = 14;
+const ISO_PREFIX = /^(\d{4}-\d{2}-\d{2})/;
+
+/**
+ * Gentle backup reminder shown when the user has plants and hasn't backed up in 60+ days
+ * (or 14+ days since adding their first plant with no backup yet). Dismissible for 14 days.
+ */
+export async function backupBanner(h, { onOpen, onDismiss } = {}) {
+  const [plants, lastBackup, dismissed] = await Promise.all([
+    store.listPlants(),
+    store.getKV('lastBackup'),
+    store.getKV('backupBannerDismissed'),
+  ]);
+  if (!plants.length) return null;
+  const now = new Date();
+  if (dismissed && ISO_PREFIX.test(dismissed)) {
+    const elapsed = daysUntil(now, parseDate(dismissed.slice(0, 10)));
+    if (elapsed >= 0 && elapsed < BACKUP_DISMISS_DAYS) return null;
+  }
+  let due = false;
+  if (lastBackup && ISO_PREFIX.test(lastBackup)) {
+    due = daysUntil(now, parseDate(lastBackup.slice(0, 10))) >= BACKUP_REMIND_DAYS;
+  } else {
+    const createdDates = plants
+      .map((p) => (typeof p.createdAt === 'string' && ISO_PREFIX.test(p.createdAt) ? p.createdAt.slice(0, 10) : null))
+      .filter(Boolean)
+      .sort();
+    if (createdDates.length) {
+      due = daysUntil(now, parseDate(createdDates[0])) >= FIRST_BACKUP_REMIND_DAYS;
+    }
+  }
+  if (!due) return null;
+  return h('div', { class: 'banner backup-banner', role: 'status', 'data-testid': 'backup-banner' },
+    h('span', {}, `Tipp: Sichere deine ${plants.length} Pflanzen ab und zu als Backup.`),
+    h('div', { class: 'banner-actions' },
+      h('button', { type: 'button', class: 'btn small', 'data-testid': 'backup-banner-open', onclick: () => onOpen?.() }, 'Sichern'),
+      h('button', {
+        type: 'button',
+        class: 'btn small subtle',
+        'data-testid': 'backup-banner-dismiss',
+        onclick: async () => {
+          await store.setKV('backupBannerDismissed', todayKey());
+          onDismiss?.();
+        },
+      }, 'Später')));
 }
