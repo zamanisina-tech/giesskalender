@@ -43,6 +43,7 @@ REQUEST_TIMEOUT = 15
 TOTAL_DEADLINE = 45
 MAX_BACKOFF = 30
 SSL_CTX = ssl.create_default_context()
+_REAL_HTTPS_CONNECTION = http.client.HTTPSConnection
 
 Image.MAX_IMAGE_PIXELS = MAX_PIXELS
 
@@ -112,30 +113,120 @@ def _extract_resp_sock(resp):
     return getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
 
 
-def _abort_transfer(conn, state, aborted):
-    aborted.set()
+def _close_sock(sock):
+    if sock is None:
+        return
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
+def _register_sock(sock, state, lock, aborted, url):
+    if sock is None:
+        return
+    with lock:
+        if aborted.is_set():
+            abort_now = True
+        else:
+            state["sock"] = sock
+            abort_now = False
+    if abort_now:
+        _close_sock(sock)
+        raise TimeoutError(f"total download deadline exceeded for {url}")
+
+
+def _register_resp(resp, state, lock, aborted, url):
+    with lock:
+        state["resp"] = resp
+        if state["sock"] is None:
+            state["sock"] = _extract_resp_sock(resp)
+        abort_now = aborted.is_set()
+    if abort_now:
+        _close_sock(_extract_resp_sock(resp))
+        try:
+            resp.close()
+        except OSError:
+            pass
+        raise TimeoutError(f"total download deadline exceeded for {url}")
+
+
+def _abort_transfer(conn, state, lock, aborted):
+    with lock:
+        aborted.set()
+        socks = (state["sock"], getattr(conn, "sock", None), _extract_resp_sock(state["resp"]))
+        resp = state["resp"]
     seen = set()
-    for sock in (state["sock"], getattr(conn, "sock", None), _extract_resp_sock(state["resp"])):
+    for sock in socks:
         if sock is None or id(sock) in seen:
             continue
         seen.add(id(sock))
+        _close_sock(sock)
+    if resp is not None:
         try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-        try:
-            sock.close()
-        except OSError:
-            pass
-    if state["resp"] is not None:
-        try:
-            state["resp"].close()
+            resp.close()
         except OSError:
             pass
     try:
         conn.close()
     except OSError:
         pass
+
+
+def _bind_bounded_connect(conn, host, port, deadline, state, lock, aborted, url):
+    def bounded_connect():
+        rem = deadline - time.monotonic()
+        if rem <= 0 or aborted.is_set():
+            raise TimeoutError(f"total download deadline exceeded for {url}")
+        infos = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        if not infos:
+            raise OSError(f"getaddrinfo returned empty list for {host}:{port}")
+        last_exc = None
+        raw = None
+        for af, socktype, proto, _, sa in infos:
+            rem = deadline - time.monotonic()
+            if rem <= 0 or aborted.is_set():
+                raise TimeoutError(f"total download deadline exceeded for {url}")
+            cand = None
+            try:
+                cand = socket.socket(af, socktype, proto)
+                cand.settimeout(min(REQUEST_TIMEOUT, rem))
+                _register_sock(cand, state, lock, aborted, url)
+                cand.connect(sa)
+                raw = cand
+                break
+            except TimeoutError:
+                _close_sock(cand)
+                raise
+            except OSError as e:
+                last_exc = e
+                _close_sock(cand)
+                if aborted.is_set() or time.monotonic() >= deadline:
+                    raise TimeoutError(f"total download deadline exceeded for {url}") from e
+        if raw is None:
+            raise last_exc or OSError(f"failed to connect to {host}:{port}")
+        rem = deadline - time.monotonic()
+        if rem <= 0 or aborted.is_set():
+            _close_sock(raw)
+            raise TimeoutError(f"total download deadline exceeded for {url}")
+        ssl_sock = None
+        try:
+            ssl_sock = SSL_CTX.wrap_socket(raw, server_hostname=host, do_handshake_on_connect=False)
+            ssl_sock.settimeout(min(REQUEST_TIMEOUT, rem))
+            _register_sock(ssl_sock, state, lock, aborted, url)
+            ssl_sock.do_handshake()
+            if aborted.is_set() or time.monotonic() >= deadline:
+                raise TimeoutError(f"total download deadline exceeded for {url}")
+            conn.sock = ssl_sock
+        except Exception:
+            _close_sock(ssl_sock or raw)
+            raise
+
+    conn.connect = bounded_connect
 
 
 def fetch_bytes(url, max_bytes, tries=4, total_deadline=TOTAL_DEADLINE):
@@ -158,17 +249,32 @@ def fetch_bytes(url, max_bytes, tries=4, total_deadline=TOTAL_DEADLINE):
                 context=SSL_CTX,
             )
             aborted = threading.Event()
+            lock = threading.Lock()
             state = {"sock": None, "resp": None}
-            timer = threading.Timer(remaining, _abort_transfer, args=(conn, state, aborted))
+            if type(conn) is _REAL_HTTPS_CONNECTION:
+                _bind_bounded_connect(
+                    conn, parsed.hostname, parsed.port or 443, deadline, state, lock, aborted, url
+                )
+            timer = threading.Timer(remaining, _abort_transfer, args=(conn, state, lock, aborted))
             timer.daemon = True
             timer.start()
             try:
                 conn.request("GET", path, headers=UA)
-                state["sock"] = getattr(conn, "sock", None)
+                _register_sock(getattr(conn, "sock", None), state, lock, aborted, url)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or aborted.is_set():
+                    raise TimeoutError(f"total download deadline exceeded for {url}")
+                with lock:
+                    live_sock = state["sock"] or getattr(conn, "sock", None)
+                if live_sock is not None:
+                    try:
+                        live_sock.settimeout(min(REQUEST_TIMEOUT, remaining))
+                    except OSError:
+                        pass
                 resp = conn.getresponse()
-                state["resp"] = resp
-                if state["sock"] is None:
-                    state["sock"] = _extract_resp_sock(resp)
+                _register_resp(resp, state, lock, aborted, url)
+                if aborted.is_set() or time.monotonic() >= deadline:
+                    raise TimeoutError(f"total download deadline exceeded for {url}")
                 if resp.status in REDIRECT_STATUSES:
                     loc = resp.getheader("Location")
                     if hop == MAX_REDIRECTS:
@@ -190,7 +296,8 @@ def fetch_bytes(url, max_bytes, tries=4, total_deadline=TOTAL_DEADLINE):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0 or aborted.is_set():
                         raise TimeoutError(f"total download deadline exceeded for {url}")
-                    live_sock = state["sock"] or getattr(conn, "sock", None) or _extract_resp_sock(resp)
+                    with lock:
+                        live_sock = state["sock"] or getattr(conn, "sock", None) or _extract_resp_sock(resp)
                     if live_sock is not None:
                         try:
                             live_sock.settimeout(min(REQUEST_TIMEOUT, remaining))
@@ -215,9 +322,11 @@ def fetch_bytes(url, max_bytes, tries=4, total_deadline=TOTAL_DEADLINE):
                 break
             finally:
                 timer.cancel()
-                if state["resp"] is not None:
+                with lock:
+                    final_resp = state["resp"]
+                if final_resp is not None:
                     try:
-                        state["resp"].close()
+                        final_resp.close()
                     except OSError:
                         pass
                 try:
