@@ -30,21 +30,24 @@ function db() {
   return dbp;
 }
 
-async function tx(store, mode, fn) {
-  const d = await db();
-  return new Promise((resolve, reject) => {
-    const t = d.transaction(store, mode);
+function txStores(stores, mode, fn) {
+  return db().then((d) => new Promise((resolve, reject) => {
+    const t = d.transaction(stores, mode);
     let request;
     let error;
     t.oncomplete = () => resolve(request?.result);
     t.onabort = () => reject(error || t.error || new Error('Datenbanktransaktion abgebrochen'));
     try {
-      request = fn(t.objectStore(store));
+      request = fn(t);
     } catch (e) {
       error = e;
       t.abort();
     }
-  });
+  }));
+}
+
+async function tx(store, mode, fn) {
+  return txStores(store, mode, (t) => fn(t.objectStore(store)));
 }
 
 // Photos are stored as {type, bytes: ArrayBuffer}: Safari cannot store Blobs in IndexedDB in
@@ -57,10 +60,10 @@ export const getPlant = (uid) => tx('plants', 'readonly', (s) => s.get(uid)).the
 export const putPlant = async (p) => {
   const v = validatePlant(p); // throws before the transaction starts
   const row = v.photo ? { ...v, photo: { type: v.photo.type, bytes: await v.photo.arrayBuffer() } } : v;
-  await tx('plants', 'readwrite', (s) => s.put(row));
+  await withPlantWriteLock(() => tx('plants', 'readwrite', (s) => s.put(row)));
   return v;
 };
-export const deletePlant = (uid) => tx('plants', 'readwrite', (s) => s.delete(uid));
+export const deletePlant = (uid) => withPlantWriteLock(() => tx('plants', 'readwrite', (s) => s.delete(uid)));
 
 /**
  * Read-modify-write of ONE plant inside a single readwrite transaction, so concurrent actions
@@ -74,7 +77,7 @@ export async function updatePlant(uid, mutate, { photo } = {}) {
   let saved = null;
   let failure = null;
   try {
-    await tx('plants', 'readwrite', (s) => {
+    await withPlantWriteLock(() => tx('plants', 'readwrite', (s) => {
       const get = s.get(uid);
       get.onsuccess = () => {
         try {
@@ -83,7 +86,10 @@ export async function updatePlant(uid, mutate, { photo } = {}) {
           const draft = { ...raw, history: [...(raw.history || [])], refs: [...(raw.refs || [])] };
           delete draft.photo;
           if (mutate(draft) === false) return;
-          const v = validatePlant({ ...draft, uid: raw.uid, photo: null });
+          const v = validatePlant(
+            { ...draft, uid: raw.uid, photo: null },
+            { allowFutureFertilized: draft.lastFertilized === raw.lastFertilized },
+          );
           const row = { ...v, photo: photoRow !== undefined ? photoRow : raw.photo ?? null };
           s.put(row);
           saved = hydrate(row);
@@ -93,7 +99,7 @@ export async function updatePlant(uid, mutate, { photo } = {}) {
         }
       };
       return get;
-    });
+    }));
   } catch (e) {
     throw failure || e;
   }
@@ -135,16 +141,33 @@ function validDate(value) {
 }
 
 /** Strict schema check – used for every write and for backup imports (untrusted input). */
-export function validatePlant(p) {
+export function validatePlant(p, { allowFutureFertilized = false } = {}) {
   if (!p || typeof p !== 'object') throw new Error('Ungültige Pflanze');
   const name = typeof p.name === 'string' ? p.name.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 60) : '';
   if (!name) throw new Error('Name fehlt');
   if (typeof p.uid !== 'string' || !UID_RE.test(p.uid)) throw new Error('Ungültige ID');
   if (p.speciesId != null && (typeof p.speciesId !== 'string' || !SPECIES_RE.test(p.speciesId))) throw new Error('Ungültige Art');
   if (!validDate(p.lastWatered)) throw new Error('Ungültiges Datum');
-  if (p.customInterval != null && typeof p.customInterval !== 'number') throw new Error('Intervall muss eine Zahl sein');
+  if (p.customInterval != null && (typeof p.customInterval !== 'number' || !Number.isFinite(p.customInterval))) throw new Error('Intervall muss eine Zahl sein');
   const ci = p.customInterval == null ? null : Math.round(p.customInterval);
   if (ci !== null && !(ci >= 1 && ci <= 90)) throw new Error('Intervall muss zwischen 1 und 90 Tagen liegen');
+  if (p.room != null && typeof p.room !== 'string') throw new Error('Ungültiger Standort');
+  const room = typeof p.room === 'string' ? (p.room.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 40) || null) : null;
+  if (p.notes != null && typeof p.notes !== 'string') throw new Error('Ungültige Notiz');
+  const notes = typeof p.notes === 'string'
+    ? p.notes.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0009\u000b-\u001f\u007f]/g, '').trim().slice(0, 500)
+    : '';
+  if (p.snoozeUntil != null && !validDate(p.snoozeUntil)) throw new Error('Ungültiges Verschiebedatum');
+  const snoozeUntil = p.snoozeUntil ?? null;
+  if (p.fertilizeInterval != null && (typeof p.fertilizeInterval !== 'number' || !Number.isInteger(p.fertilizeInterval))) {
+    throw new Error('Dünge-Intervall muss eine ganze Zahl sein');
+  }
+  const fi = p.fertilizeInterval == null ? null : p.fertilizeInterval;
+  if (fi !== null && !(fi >= 7 && fi <= 180)) throw new Error('Dünge-Intervall muss zwischen 7 und 180 Tagen liegen');
+  if (p.lastFertilized != null && (!validDate(p.lastFertilized) || (!allowFutureFertilized && p.lastFertilized > toISODate(new Date())))) {
+    throw new Error('Ungültiges Düngedatum');
+  }
+  const lastFertilized = p.lastFertilized ?? null;
   const history = Array.isArray(p.history) ? p.history.filter(validDate).slice(-100) : [];
   const embedding = validVector(p.embedding);
   // extra reference embeddings of the same plant (confirmed photos) – newest last, capped
@@ -159,6 +182,7 @@ export function validatePlant(p) {
   const photo = p.photo instanceof Blob && /^image\/(jpeg|png|webp)$/.test(p.photo.type) && p.photo.size < 5e6 ? p.photo : null;
   return {
     uid: p.uid, name, speciesId: p.speciesId ?? null, customInterval: ci, lastWatered: p.lastWatered,
+    room, notes, snoozeUntil, fertilizeInterval: fi, lastFertilized,
     history, embedding, refs, photo, createdAt: typeof p.createdAt === 'string' ? p.createdAt.slice(0, 30) : new Date().toISOString(),
   };
 }
@@ -233,8 +257,134 @@ function exceedsUtf8Limit(text, limit) {
   return bytes > limit;
 }
 
-/** Backup import – treats the file as untrusted input. Returns number of imported plants. */
-export async function importBackup(text, knownSpecies) {
+/** Backup import – treats the file as untrusted input. Serialized to prevent overlapping imports. */
+let importChain = Promise.resolve();
+let activeImports = 0;
+const IMPORT_LOCK = 'giesskalender-import';
+const IMPORT_LEASE_KEY = 'importLease';
+const IMPORT_LEASE_TTL = 30_000;
+
+function waitForLeaseRelease() {
+  return new Promise((resolve) => {
+    let settled = false;
+    let bc = null;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { bc?.close(); } catch { /* ignore */ }
+      resolve();
+    };
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        bc = new BroadcastChannel(IMPORT_LOCK);
+        bc.onmessage = (ev) => { if (ev.data === 'done') done(); };
+      } catch { bc = null; }
+    }
+    const timer = setTimeout(done, 50);
+  });
+}
+
+async function waitCrossTabLease() {
+  const deadline = Date.now() + IMPORT_LEASE_TTL;
+  while (Date.now() < deadline) {
+    const lease = await getKV(IMPORT_LEASE_KEY).catch(() => null);
+    if (!lease || typeof lease.ts !== 'number' || Date.now() - lease.ts >= IMPORT_LEASE_TTL) return;
+    await waitForLeaseRelease();
+  }
+}
+
+async function tryAcquireLease(id) {
+  let acquired = false;
+  await tx('kv', 'readwrite', (s) => {
+    const get = s.get(IMPORT_LEASE_KEY);
+    get.onsuccess = () => {
+      const cur = get.result;
+      const now = Date.now();
+      if (!cur || typeof cur.ts !== 'number' || now - cur.ts >= IMPORT_LEASE_TTL) {
+        s.put({ id, ts: now }, IMPORT_LEASE_KEY);
+        acquired = true;
+      }
+    };
+    return get;
+  });
+  return acquired;
+}
+
+async function acquireCrossTabLease(id) {
+  const deadline = Date.now() + IMPORT_LEASE_TTL * 2;
+  while (Date.now() < deadline) {
+    if (await tryAcquireLease(id)) return true;
+    await waitForLeaseRelease();
+  }
+  return tryAcquireLease(id);
+}
+
+async function renewCrossTabLease(id) {
+  await tx('kv', 'readwrite', (s) => {
+    const get = s.get(IMPORT_LEASE_KEY);
+    get.onsuccess = () => {
+      const cur = get.result;
+      const now = Date.now();
+      if (cur && cur.id === id && typeof cur.ts === 'number' && now - cur.ts < IMPORT_LEASE_TTL) {
+        s.put({ id, ts: now }, IMPORT_LEASE_KEY);
+      }
+    };
+    return get;
+  }).catch(() => {});
+}
+
+async function releaseCrossTabLease(id) {
+  await tx('kv', 'readwrite', (s) => {
+    const get = s.get(IMPORT_LEASE_KEY);
+    get.onsuccess = () => {
+      if (get.result?.id === id) s.delete(IMPORT_LEASE_KEY);
+    };
+    return get;
+  }).catch(() => {});
+}
+
+function broadcastLeaseDone() {
+  if (typeof BroadcastChannel !== 'function') return;
+  try {
+    const bc = new BroadcastChannel(IMPORT_LOCK);
+    bc.postMessage('done');
+    bc.close();
+  } catch { /* ignore */ }
+}
+
+function withPlantWriteLock(fn) {
+  const run = async () => {
+    if (navigator.locks) return navigator.locks.request(IMPORT_LOCK, { mode: 'shared' }, fn);
+    await waitCrossTabLease();
+    return fn();
+  };
+  return activeImports > 0 ? importChain.then(run, run) : run();
+}
+
+export function importBackup(text, knownSpecies) {
+  activeImports++;
+  const run = async () => {
+    if (navigator.locks) return navigator.locks.request(IMPORT_LOCK, () => importBackupOnce(text, knownSpecies));
+    const id = newUid();
+    if (!(await acquireCrossTabLease(id))) throw new Error('Anderer Import läuft noch – bitte erneut versuchen');
+    const heartbeat = setInterval(() => { renewCrossTabLease(id); }, Math.floor(IMPORT_LEASE_TTL / 3));
+    try {
+      return await importBackupOnce(text, knownSpecies, id);
+    } finally {
+      clearInterval(heartbeat);
+      await releaseCrossTabLease(id);
+      broadcastLeaseDone();
+    }
+  };
+  const next = importChain.then(run, run);
+  importChain = next.catch(() => {}).finally(() => { activeImports--; });
+  return next;
+}
+
+const OPTIONAL_V1_FIELDS = ['room', 'notes', 'snoozeUntil', 'fertilizeInterval', 'lastFertilized'];
+
+async function importBackupOnce(text, knownSpecies, leaseId = null) {
   if (typeof text !== 'string' || text.length > 60e6) throw new Error('Datei zu groß');
   let data;
   try { data = JSON.parse(text); } catch { throw new Error('Keine gültige Backup-Datei'); }
@@ -252,6 +402,8 @@ export async function importBackup(text, knownSpecies) {
     const v = validatePlant({
       uid: p.uid, name: p.name, speciesId: p.speciesId, customInterval: p.customInterval,
       lastWatered: p.lastWatered, history: p.history, createdAt: p.createdAt,
+      room: p.room, notes: p.notes, snoozeUntil: p.snoozeUntil,
+      fertilizeInterval: p.fertilizeInterval, lastFertilized: p.lastFertilized,
       embedding: full ? p.embedding : null, refs: full ? p.refs : [],
     });
     if (seen.has(v.uid)) throw new Error('Doppelte Pflanzen-ID');
@@ -264,24 +416,61 @@ export async function importBackup(text, knownSpecies) {
     const { photo } = data.plants[i];
     if (photo != null) valid[i].photo = await decodePhoto(photo);
   }
-  if (valid.length) await tx('plants', 'readwrite', (s) => {
-    for (const p of valid) {
+  const writePlants = (s) => {
+    for (let i = 0; i < valid.length; i++) {
+      const p = valid[i];
       if (full) {
         s.put(p);
         continue;
       }
+      const raw = data.plants[i];
       const get = s.get(p.uid);
       get.onsuccess = () => {
         const existing = get.result;
         const sameSpecies = existing && existing.speciesId === p.speciesId;
-        s.put({
+        const merged = {
           ...p,
           photo: existing?.photo ?? null,
           embedding: sameSpecies ? existing.embedding ?? null : null,
           refs: sameSpecies ? existing.refs ?? [] : [],
-        });
+        };
+        if (existing) {
+          for (const key of OPTIONAL_V1_FIELDS) {
+            if (!Object.prototype.hasOwnProperty.call(raw, key) && existing[key] !== undefined) {
+              merged[key] = existing[key];
+            }
+          }
+        }
+        s.put(merged);
       };
     }
-  });
+  };
+  if (valid.length) {
+    if (leaseId) {
+      let leaseLost = null;
+      try {
+        await txStores(['kv', 'plants'], 'readwrite', (t) => {
+          const kv = t.objectStore('kv');
+          const plants = t.objectStore('plants');
+          const check = kv.get(IMPORT_LEASE_KEY);
+          check.onsuccess = () => {
+            const cur = check.result;
+            const now = Date.now();
+            if (!cur || cur.id !== leaseId || typeof cur.ts !== 'number' || now - cur.ts >= IMPORT_LEASE_TTL) {
+              leaseLost = new Error('Import unterbrochen – bitte erneut versuchen');
+              t.abort();
+              return;
+            }
+            writePlants(plants);
+          };
+          return check;
+        });
+      } catch (e) {
+        throw leaseLost || e;
+      }
+    } else {
+      await tx('plants', 'readwrite', writePlants);
+    }
+  }
   return valid.length;
 }

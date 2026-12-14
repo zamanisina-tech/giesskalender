@@ -77,7 +77,7 @@ html, body {
   overflow-x: clip;
 }
 
-button, label.btn, a, input, select {
+button, label.btn, a, input, select, textarea, summary {
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
 }
@@ -91,7 +91,12 @@ button {
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
-label.btn:focus-visible {
+textarea:focus-visible,
+summary:focus-visible,
+label.btn:focus-visible,
+input.visually-hidden:focus-visible + label.btn,
+.form:has(#photo:focus-visible) label[for="photo"],
+.wrap:has(#find-photo:focus-visible) label[for="find-photo"] {
   outline: 2px solid var(--brand);
   outline-offset: 2px;
 }
@@ -363,6 +368,28 @@ h2 {
   padding: 0 12px 0 4px;
   display: flex;
   align-items: center;
+  gap: 6px;
+}
+
+.snooze {
+  display: inline-grid;
+  place-items: center;
+  min-width: 44px;
+  height: 44px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 650;
+  line-height: 1;
+  transition: transform 0.14s ease, background-color 0.14s ease;
+}
+
+.snooze:active {
+  transform: scale(0.92);
+  background: var(--surface-2);
 }
 
 .water {
@@ -445,7 +472,8 @@ h2 {
 }
 
 input,
-select {
+select,
+textarea {
   -webkit-appearance: none;
   appearance: none;
   font: inherit;
@@ -461,8 +489,14 @@ select {
   transition: border-color 0.15s ease, background-color 0.15s ease;
 }
 
+textarea {
+  resize: vertical;
+  min-height: 76px;
+}
+
 input:focus,
-select:focus {
+select:focus,
+textarea:focus {
   border-color: var(--brand);
   background: var(--surface);
 }
@@ -768,12 +802,34 @@ select:focus {
 }
 
 .history li {
-  padding: 6px 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 6px 4px 11px;
   border-radius: 999px;
   background: var(--surface-2);
   color: var(--muted);
   font-size: 0.86rem;
   font-weight: 500;
+}
+
+.history-del {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 1.05rem;
+  line-height: 1;
+  padding: 0;
+}
+
+.history-del:active {
+  background: var(--line);
+  color: var(--text);
 }
 
 /* ---------- Panels (Settings & Grouped Cards) ---------- */
@@ -923,3 +979,106 @@ select:focus {
 .find-results { display: grid; gap: 10px; margin-top: 12px; }
 .card.match { flex-direction: column; padding: 0 12px 12px; }
 .card.match.best { border-color: var(--brand); box-shadow: 0 0 0 2px var(--brand) inset; }
+
+/* room filters, status row, fertilize, quick actions, vacation plan, backup banner */
+.room-filters {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 0 12px;
+  margin: 0;
+  -webkit-overflow-scrolling: touch;
+}
+.room-filters .chip { flex: none; }
+.status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+}
+.status-row .status { margin-top: 0; }
+.status.fert-pill {
+  color: var(--brand);
+  background: var(--brand-soft);
+}
+.more-fields {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+}
+.more-fields summary {
+  cursor: pointer;
+  color: var(--brand);
+  font-size: 0.9rem;
+  font-weight: 600;
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+}
+.more-fields-body {
+  display: grid;
+  gap: 14px;
+  margin-top: 10px;
+}
+.hero-wrap:empty { display: none; }
+.quick-actions { margin: 0 0 14px; }
+.quick-actions[hidden] { display: none; }
+.photo-panel { margin-top: 14px; }
+.btn.subtle {
+  background: var(--surface-2);
+  border-color: var(--line);
+  color: var(--muted);
+  box-shadow: none;
+}
+.btn[hidden] { display: none; }
+.banner-actions {
+  display: flex;
+  gap: 6px;
+  flex: none;
+}
+.backup-banner {
+  border-color: var(--line-strong);
+}
+.vacation-intro { margin: 0 0 10px; }
+.vacation-actions { margin: 0 0 14px; }
+.vacation-day h2 { margin-bottom: 10px; }
+.vacation-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: grid;
+  gap: 8px;
+}
+.vacation-list li {
+  padding: 8px 10px;
+  border-radius: var(--radius-ctrl);
+  background: var(--surface-2);
+  font-size: 0.94rem;
+}
+.room-inline { color: var(--muted); font-weight: 500; }
+.overdue-inline { color: var(--overdue); font-weight: 600; }
+.note-inline {
+  display: block;
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 0.84rem;
+  white-space: pre-wrap;
+}
+.vacation-raw summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--brand);
+  min-height: 36px;
+  display: flex;
+  align-items: center;
+}
+.vacation-text {
+  margin: 10px 0 0;
+  padding: 12px;
+  border-radius: var(--radius-ctrl);
+  background: var(--surface-2);
+  color: var(--text);
+  font: 0.85rem/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

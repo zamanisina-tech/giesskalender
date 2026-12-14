@@ -72,7 +72,26 @@ alle Änderungen an einer Pflanze laufen als ein einziger Lese-Schreib-Vorgang (
 veraltete Formulare, Rückgängig überschreibt keine späteren Änderungen), keine Doppel-Bestätigungen,
 keine doppelt angelegten Pflanzen, alte Ergebnisse verfallen beim nächsten Foto.
 
-Offen (mittel/niedrig): Bildabmessungen werden erst nach dem Dekodieren begrenzt (sehr große Bilder
-können auf alten iPhones Speicher kosten); überlappende Importe; Objekt-URLs werden erst beim nächsten
-Bildschirmwechsel freigegeben; Fokus-Markierung der Foto-Knöpfe bei Tastaturbedienung.
+## Nachtrag: Alltagsfunktionen & Quick-Wins (14.12.2026)
+
+Neue Eingaben & Felder: Standort/Zimmer (`room`, max. 40 Zeichen, Steuerzeichen entfernt), Notizen
+(`notes`, max. 500 Zeichen, Steuerzeichen außer Zeilenumbruch entfernt), Verschiebedatum (`snoozeUntil`),
+Dünge-Intervall (7–180 Tage) und Düngedatum (`lastFertilized`), Urlaubsplan-Textausgabe und Titelbild-Wechsel.
+Alle neuen Felder werden in `store.validatePlant` streng typ- und formatgeprüft (auch bei Backup-Importen),
+im DOM ausschließlich über `textContent`/`createElement` gerendert (kein `innerHTML`) und im `.ics`-Export
+RFC-5545-escaped und gefaltet.
+
+Aus dem vorherigen Review behoben:
+- **Gleichzeitige Backup-Importe:** Serialisierung über Promise-Kette + Web Lock (`giesskalender-import`)
+  sowie UI-Sperre im Einstellungs-Import.
+- **Bildspeicher:** `normalizePhoto` prüft Bildabmessungen (`≤ 16384 px`, `≤ 100 MP`), setzt Canvas-Größe
+  und `img.src` im `finally`-Block zurück und gibt ersetzte Vorschaubild-Object-URLs sofort per Slot frei.
+- **Tastaturfokus:** Sichtbare Fokus-Markierung für versteckte `<input type="file">`-Steuerelemente an den
+  zugehörigen Foto- und Import-Buttons.
+
+Offen (niedrig): Dekodierung extrem großer Benutzer-Uploads passiert im Browser vor der Auflösungsprüfung
+(Backup-v2-JPEGs werden dagegen schon vor dem Dekodieren über den JPEG-Header auf ≤ 4096 px / 4 MP begrenzt).
+In Browsern ohne Web-Locks-API (`navigator.locks`, iOS/Safari unterstützt sie ab 15.4) prüft der
+Cross-Tab-Lease-Fallback für normale Schreibzugriffe außerhalb der Schreibtransaktion und bricht das
+Warten nach 30 s ab.
 Die Startdatenbank mit Fotos der Wohnung liegt bewusst nicht im (öffentlichen) Repository.
