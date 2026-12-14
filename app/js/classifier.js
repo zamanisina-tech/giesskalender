@@ -94,7 +94,12 @@ export function rank(img, { text, protos }, userRefs = []) {
   protos.labels.forEach((id, i) => add(id, dot(protos.vecs[i], img)));
   // user-confirmed photos count double – they show the actual plants in her home
   for (const r of userRefs) { const s = dot(r.vec, img); add(r.id, s); add(r.id, s); }
-  const logits = text.labels.map((id, i) => {
+  // Only species the model can tell apart reliably are suggested (those with shipped reference
+  // embeddings, see tools/build_prototypes.py) – plus every species she has confirmed herself.
+  // All other species remain selectable via search. Without prototypes, fall back to all labels.
+  const active = byId.size ? text.labels.map((id, i) => [id, i]).filter(([id]) => byId.has(id))
+    : text.labels.map((id, i) => [id, i]);
+  const logits = active.map(([id, i]) => {
     const sims = (byId.get(id) || []).sort((a, b) => b - a).slice(0, K);
     const knn = sims.length ? sims.reduce((a, b) => a + b, 0) / sims.length : 0;
     return 100 * ((1 - W_TEXT) * knn + W_TEXT * dot(text.vectors[i], img));
@@ -102,5 +107,5 @@ export function rank(img, { text, protos }, userRefs = []) {
   const m = Math.max(...logits);
   const ex = logits.map((l) => Math.exp(l - m));
   const z = ex.reduce((a, b) => a + b, 0);
-  return text.labels.map((id, i) => ({ id, score: ex[i] / z })).sort((a, b) => b.score - a.score);
+  return active.map(([id], j) => ({ id, score: ex[j] / z })).sort((a, b) => b.score - a.score);
 }

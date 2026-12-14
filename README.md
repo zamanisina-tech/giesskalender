@@ -4,7 +4,8 @@ Progressive Web App: Foto aufnehmen → Pflanze wird **auf dem Gerät** erkannt 
 → Erinnerung per **Alarm im iPhone-Kalender** und App-Mitteilung/Badge.
 
 ## Funktionen
-- Erkennung per Foto (CLIP, offline, privat), Top-3-Vorschläge zum Antippen, 50 Arten mit Pflegehinweisen
+- **169 Zimmerpflanzen-Arten** mit Gießintervallen und Pflegehinweisen, durchsuchbar nach deutschem Namen, lateinischem Namen, Synonym oder Familie
+- Erkennung per Foto (CLIP, offline, privat), Top-3-Vorschläge zum Antippen – automatisch vorgeschlagen werden die 110 Arten, die das Modell zuverlässig unterscheidet; alle übrigen über die Suche
 - Lernt mit: bestätigte Fotos verbessern die Erkennung derselben Pflanze
 - Intervall je Jahreszeit (Mär–Okt / Nov–Feb), frei anpassbar
 - „💧 Gegossen“-Knopf mit Rückgängig, Verlauf, überfällige Pflanzen oben
@@ -36,5 +37,17 @@ Neuaufbau der Erkennungsdaten: `tools/fetch_references.py` → `tools/build_prot
 `tools/build_embeddings.py`; Genauigkeit: `tools/evaluate.py`.
 
 Erkennungsgenauigkeit auf den 22 echten (teils unübersichtlichen) Fotos: **Top-1 14/22, Top-3 19/22**.
+
+## Datenquellen & Lizenzen
+| Quelle | Lizenz | Verwendung |
+|---|---|---|
+| [Wikidata](https://www.wikidata.org) | CC0 | deutsche Namen, Synonyme, Familie, iNaturalist-ID (`tools/build_catalog.py`, nur beim Bauen) |
+| [iNaturalist](https://www.inaturalist.org) | Fotos CC-BY/-NC u. a. | Referenzfotos → nur Zahlen-Embeddings werden ausgeliefert, keine Bilder |
+| CLIP ViT-B/16 (OpenAI, via Xenova) | MIT | Erkennungsmodell |
+| Gießintervalle & Pflegetipps | eigene Zusammenstellung | nach Pflegegruppen (`tools/catalog_source.json`) |
+
+Die App ruft zur Laufzeit keinen dieser Dienste auf. Neuaufbau: `tools/build_catalog.py` → `tools/fetch_references.py` →
+`tools/build_embeddings.py` → `tools/build_prototypes.py` (wählt automatisch erkennbare Arten: Top-3 bei ≥ 4 von 6
+zurückgehaltenen Referenzfotos).
 
 Sicherheit: siehe [SECURITY.md](SECURITY.md).

@@ -910,3 +910,6 @@ select:focus {
 .banner { display: flex; gap: 10px; align-items: center; justify-content: space-between; background: var(--surface);
   border: 1px solid var(--brand); border-radius: 14px; padding: 10px 12px; margin: 0 0 12px; font-size: .95rem; }
 .btn.small { margin: 0; padding: 8px 14px; min-height: 44px; flex: none; width: auto; }
+
+/* species search above the species select */
+.species-search { margin: 0 0 8px; }

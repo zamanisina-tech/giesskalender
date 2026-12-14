@@ -178,6 +178,36 @@ export function stripJpegMetadata(b) {
   return res;
 }
 
+// ---------- species search (filters the native select; iOS ignores hidden <option>s, so options are rebuilt) ----------
+const fold = (t) => String(t).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+
+export function matchSpecies(s, q) {
+  const words = fold(q).split(/\s+/).filter(Boolean);
+  const hay = fold([s.de, s.latin, ...(s.aliases || []), s.family || ''].join(' '));
+  return words.every((w) => hay.includes(w));
+}
+
+function speciesSearch($select) {
+  const all = [...species].sort((a, b) => a.de.localeCompare(b.de, 'de'));
+  const fill = (q) => {
+    const keep = $select.value;
+    const hits = q ? all.filter((s) => matchSpecies(s, q)) : all;
+    $select.replaceChildren(
+      h('option', { value: '' }, q ? `${hits.length} Treffer – Art wählen …` : 'Art manuell wählen …'),
+      ...hits.map((s) => h('option', { value: s.id }, `${s.de} – ${s.latin}`)));
+    if (keep && !hits.some((s) => s.id === keep)) {
+      const s = speciesById.get(keep); // never drop the current choice from the list
+      if (s) $select.append(h('option', { value: s.id }, `${s.de} – ${s.latin}`));
+    }
+    $select.value = keep;
+  };
+  const $q = h('input', { type: 'search', class: 'species-search', 'data-testid': 'species-search', maxlength: 40,
+    placeholder: `Art suchen (${species.length} Arten) – z. B. Kaktus, Farn, Calathea`, autocomplete: 'off', enterkeyhint: 'search',
+    'aria-label': 'Pflanzenart suchen' });
+  $q.addEventListener('input', () => fill($q.value.trim()));
+  return $q;
+}
+
 async function renderAdd(g) {
   const state = { photo: null, embedding: null, speciesId: null, suggestions: [], selection: 0 };
   const $preview = h('div', { class: 'preview' },
@@ -291,6 +321,7 @@ async function renderAdd(g) {
       $preview,
       $photoBtn,
       $file, $status, $suggest,
+      speciesSearch($select),
       h('div', { class: 'select-wrap' }, $select),
       $care,
       h('section', { class: 'panel form-panel' },

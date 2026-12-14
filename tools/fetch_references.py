@@ -7,7 +7,7 @@ NEVER shipped – only their CLIP embeddings end up in the app (see build_protot
 import json, pathlib, sys, time, urllib.parse, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-N = int(sys.argv[1]) if len(sys.argv) > 1 else 40
+N = int(sys.argv[1]) if len(sys.argv) > 1 else 30
 UA = {"User-Agent": "houseplant-reminder-build/1.0"}
 
 def get(url):
@@ -27,7 +27,7 @@ for p in plants:
     have = len(list(out.glob("*.jpg")))
     if have >= N:
         continue
-    tid = taxon_id(p["inat"])
+    tid = p.get("inat_id") or taxon_id(p["inat"])  # Wikidata-provided iNaturalist id is exact
     urls = []
     # captive/cultivated observations first: they look like houseplants
     for captive in ("true", "any"):
