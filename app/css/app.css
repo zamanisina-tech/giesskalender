@@ -981,7 +981,7 @@ textarea:focus {
 .species-categories .chip {
   flex: none;
   padding: 6px 12px;
-  min-height: 36px;
+  min-height: 44px;
   font-size: 0.84rem;
 }
 .field {

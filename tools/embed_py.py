@@ -40,5 +40,10 @@ def embed(paths, batch=32):
         if not xs:
             continue
         e = _sess.run(None, {"pixel_values": np.stack(xs)})[0]
-        out.append(e / np.linalg.norm(e, axis=1, keepdims=True))
+        norms = np.linalg.norm(e, axis=1, keepdims=True)
+        valid = np.isfinite(norms[:, 0]) & (norms[:, 0] > 0)
+        if np.any(valid):
+            out.append(e[valid] / norms[valid])
+    if not out:
+        return np.empty((0, 512), dtype=np.float32)
     return np.concatenate(out).astype(np.float32)

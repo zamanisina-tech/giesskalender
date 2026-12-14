@@ -26,14 +26,32 @@ async function getJSON(url) {
   return r.json();
 }
 
-function decodePrototypes(p) {
+export function decodePrototypes(p) {
+  if (!p || typeof p !== 'object' || p.dim !== 512 ||
+      typeof p.scale !== 'number' || !Number.isFinite(p.scale) || p.scale <= 0 ||
+      !Array.isArray(p.labels) || typeof p.data !== 'string') {
+    throw new Error('Ungültige Prototyp-Metadaten');
+  }
   const bin = atob(p.data);
+  if (bin.length !== p.labels.length * p.dim) {
+    throw new Error('Ungültige Prototyp-Datenlänge');
+  }
   const q = new Int8Array(bin.length);
   for (let i = 0; i < bin.length; i++) q[i] = (bin.charCodeAt(i) << 24) >> 24;
   const vecs = [];
   for (let i = 0; i < p.labels.length; i++) {
+    if (typeof p.labels[i] !== 'string' || !p.labels[i]) {
+      throw new Error('Ungültiges Prototyp-Label');
+    }
     const v = new Float32Array(p.dim);
-    for (let k = 0; k < p.dim; k++) v[k] = q[i * p.dim + k] / p.scale;
+    let normSq = 0;
+    for (let k = 0; k < p.dim; k++) {
+      const val = q[i * p.dim + k] / p.scale;
+      if (!Number.isFinite(val)) throw new Error('Ungültiger Prototyp-Wert');
+      v[k] = val;
+      normSq += val * val;
+    }
+    if (!(normSq > 0)) throw new Error('Null-Vektor in Prototypen');
     vecs.push(v);
   }
   return { labels: p.labels, vecs };
@@ -48,10 +66,9 @@ export function loadClassifier(base = new URL('../', import.meta.url).href) {
         AutoProcessor.from_pretrained(MODEL_ID),
         CLIPVisionModelWithProjection.from_pretrained(MODEL_ID, { dtype: 'q8', device: 'wasm' }),
         getJSON(new URL('data/text-embeddings.json', base)),
-        getJSON(new URL('data/prototypes.json', base)).catch(() => ({ labels: [], data: '', dim: 512, scale: 127 })),
+        getJSON(new URL('data/prototypes.json', base)).then(decodePrototypes).catch(() => ({ labels: [], vecs: [] })),
       ]);
-      const decoded = decodePrototypes(protos);
-      return { processor, model, text, protos: decoded };
+      return { processor, model, text, protos };
     })();
     ready.catch(() => { ready = null; });
   }

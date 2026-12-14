@@ -99,9 +99,24 @@ Die Startdatenbank mit Fotos der Wohnung liegt bewusst nicht im (öffentlichen) 
 ## Nachtrag: Katalog-Erweiterung & Kategorie-Suche (14.12.2026)
 
 Der interne Pflanzenkatalog wurde von 169 auf 388 Arten erweitert (+219 Arten aus den Bereichen
-Zimmerpflanzen, Balkon & Kübel, Küchenkräuter & Obst/Gemüse, Sukkulenten & Kakteen sowie
+Zimmerpflanzen, Balkon & Kübel, Küchenkräuter, Obst & Gemüse, Sukkulenten & Kakteen sowie
 Orchideen, Farne, Fleischfressende und Blühpflanzen). Alle Anreicherungen (Wikidata CC0) und
-Referenz-Embeddings (iNaturalist, 195 automatisch erkannte Arten, übrige rein über Suche) erfolgen
-weiterhin ausschließlich zur Build-Zeit; zur Laufzeit entstehen keine Fremd-Requests. Die neue
-Kategorie-Filterleiste und die erweiterten deutschen Suchbegriffe in `app/js/app.js` nutzen
-ausschließlich `createElement`/`textContent` ohne `innerHTML` oder Inline-Styles (CSP-sauber).
+Referenz-Embeddings (iNaturalist) erfolgen ausschließlich zur Build-Zeit; zur Laufzeit entstehen
+keine Fremd-Requests. Die ausgelieferte Prototyp-Abdeckung umfasst 187 Arten (4.192 int8-Vektoren,
+geprüft mit derselben Kappung und Quantisierung auf zurückgehaltenen Testbildern); zusätzlich
+berücksichtigt `classifier.js` lokal bestätigte Benutzerfotos (`userRefs`) und fällt bei fehlender
+oder ungültiger Prototyp-Datei automatisch auf reine Text-Embeddings zurück.
+
+Härtung nach Codex-Audit:
+- **Build-Skripte:** `tools/fetch_references.py` erzwingt HTTPS und eine Host-Allowlist inkl.
+  Redirect-Prüfung (SSRF-Schutz), begrenzte Streaming-Downloads mit Pillow-Validierung, atomare
+  Schreibvorgänge, `ID_RE`-Pfadprüfung ohne Symlinks und exakte Taxon-Treffer. `tools/build_catalog.py`
+  entfernt Unicode-Steuer-/Formatzeichen (`Cc`/`Cf`) in allen generierten Textfeldern und validiert
+  alle Felder zentral. `tools/build_prototypes.py` prüft Cache-Fingerprints, Vektor-Dimensionen,
+  Endlichkeit und Normen und veröffentlicht `plants.json` und `prototypes.json` atomar nach Validierung.
+- **Laufzeit & Service Worker:** `decodePrototypes()` in `app/js/classifier.js` prüft Metadaten,
+  exakte Bytelänge, Endlichkeit und Nicht-Null-Normen und wirft bei defekten Bundles für sauberen
+  Fallback. `app/sw.js` (`v9`) schreibt nur bekannte `SHELL`-Pfade ohne Query-Strings in den Shell-Cache.
+- **DOM & Barrierefreiheit:** Kategorie-Filterleiste und Suchbegriffe in `app/js/app.js` nutzen
+  ausschließlich `createElement`/`textContent` (kein `innerHTML`, keine Inline-Styles), beide
+  Art-`<select>`-Felder besitzen barrierefreie Namen und Kategorie-Chips eine Touch-Höhe von 44 px.

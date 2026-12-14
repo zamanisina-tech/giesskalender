@@ -8,7 +8,7 @@ Build-time only; the app never contacts Wikidata. Existing species ids are never
   python3 tools/build_catalog.py            # uses cache when present
   python3 tools/build_catalog.py --refresh  # re-query Wikidata
 """
-import json, pathlib, re, sys, time, urllib.error, urllib.parse, urllib.request
+import json, os, pathlib, re, sys, tempfile, time, unicodedata, urllib.error, urllib.parse, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "app/data/plants.json"
@@ -153,13 +153,37 @@ def best_item(entry):
     return items[0] if items else (None, None)
 
 
+def sanitize_text(s):
+    cleaned = "".join(c for c in str(s) if unicodedata.category(c) not in ("Cc", "Cf"))
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def clean_names(names, exclude):
     seen, out = {n.casefold() for n in exclude}, []
     for n in names:
-        n = re.sub(r"\s+", " ", str(n)).strip()
+        n = sanitize_text(n)
         if 2 <= len(n) <= 60 and n.casefold() not in seen and not re.search(r"[<>{}\\]", n):
             seen.add(n.casefold()); out.append(n)
     return out[:8]
+
+
+def validate_species(p):
+    assert ID_RE.fullmatch(p["id"]), p["id"]
+    assert 1 <= p["summer"] <= 90 and 1 <= p["winter"] <= 90, p["id"]
+    for k in ("de", "latin", "light", "tip"):
+        v = p.get(k)
+        assert isinstance(v, str) and v and not any(unicodedata.category(c) in ("Cc", "Cf") for c in v), (p["id"], k)
+    assert isinstance(p.get("en"), list) and p["en"], (p["id"], "en")
+    for e in p["en"]:
+        assert isinstance(e, str) and e and not any(unicodedata.category(c) in ("Cc", "Cf") for c in e), (p["id"], "en")
+    if "family" in p:
+        assert isinstance(p["family"], str) and p["family"] and not any(unicodedata.category(c) in ("Cc", "Cf") for c in p["family"]), (p["id"], "family")
+    if "wikidata" in p:
+        assert re.fullmatch(r"Q[1-9]\d*", str(p["wikidata"])), (p["id"], "wikidata")
+    if "inat_id" in p:
+        assert isinstance(p["inat_id"], int) and p["inat_id"] > 0, (p["id"], "inat_id")
+    for a in p.get("aliases", []):
+        assert isinstance(a, str) and 2 <= len(a) <= 60 and not any(unicodedata.category(c) in ("Cc", "Cf") for c in a), (p["id"], "aliases")
 
 
 def main():
@@ -187,7 +211,9 @@ def main():
         if not qid:
             missing.append(f"{p['id']} ({name})"); return p
         p["wikidata"] = qid
-        if it["family"]: p["family"] = it["family"]
+        if it["family"]:
+            fam = sanitize_text(it["family"])
+            if fam: p["family"] = fam
         if it["inat"]: p["inat_id"] = int(it["inat"])
         p["aliases"] = clean_names(([it["label"]] if it["label"] else []) + it["aliases"], [p["de"], p["latin"]])
         return p
@@ -197,10 +223,14 @@ def main():
     for s in extra:
         g = groups[s["group"]]
         p = {
-            "id": s["id"], "de": s["de"], "latin": s["latin"], "en": s["en"],
+            "id": s["id"],
+            "de": sanitize_text(s["de"]),
+            "latin": sanitize_text(s["latin"]),
+            "en": [sanitize_text(e) for e in s["en"] if sanitize_text(e)],
             "summer": s.get("summer", g["summer"]), "winter": s.get("winter", g["winter"]),
-            "light": s.get("light", g["light"]), "tip": s.get("tip", g["tip"]),
-            "inat": taxon(s), "group": s["group"],
+            "light": sanitize_text(s.get("light", g["light"])),
+            "tip": sanitize_text(s.get("tip", g["tip"])),
+            "inat": sanitize_text(taxon(s)), "group": s["group"],
         }
         p = enrich(p, taxon(s))
         qid, it = best_item(wd.get(taxon(s)))
@@ -209,8 +239,20 @@ def main():
         out.append(p)
 
     for p in out:
-        assert 1 <= p["summer"] <= 90 and 1 <= p["winter"] <= 90, p["id"]
-    OUT.write_text("[\n" + ",\n".join("  " + json.dumps(p, ensure_ascii=False) for p in out) + "\n]\n")
+        validate_species(p)
+    text = "[\n" + ",\n".join("  " + json.dumps(p, ensure_ascii=False) for p in out) + "\n]\n"
+    fd, tmp = tempfile.mkstemp(dir=OUT.parent, prefix=".plants.json.tmp_")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, OUT)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
     print(f"wrote {OUT}: {len(out)} species ({len(extra)} new)")
     if missing:
         print("no Wikidata match:", ", ".join(missing))

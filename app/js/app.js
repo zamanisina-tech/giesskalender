@@ -345,10 +345,10 @@ export const SPECIES_CATEGORIES = [
   { id: 'all', label: 'Alle', groups: null },
   { id: 'indoor', label: 'Zimmerpflanzen', groups: new Set(['trop_dry', 'trop_moderate', 'trop_moist', 'palm', 'bromeliad']) },
   { id: 'balcony', label: 'Balkon & Kübel', groups: new Set(['balcony', 'container']) },
-  { id: 'herb', label: 'Kräuter & Obst', groups: new Set(['herb', 'edible']) },
+  { id: 'herb', label: 'Kräuter, Obst & Gemüse', groups: new Set(['herb', 'edible']) },
   { id: 'succulent', label: 'Sukkulenten & Kakteen', groups: new Set(['succulent', 'succ_shade', 'cactus', 'epi_cactus']) },
   { id: 'flowering', label: 'Blühpflanzen', groups: new Set(['flowering']) },
-  { id: 'special', label: 'Orchideen & Farne', groups: new Set(['orchid', 'fern', 'bog']) },
+  { id: 'special', label: 'Orchideen, Farne & Co.', groups: new Set(['orchid', 'fern', 'bog']) },
 ];
 
 export function speciesGroup(s) {
@@ -381,9 +381,9 @@ function speciesSearch($select, { testId = 'species-search', emptyLabel = 'Art m
   const $q = h('input', { type: 'search', class: 'species-search', 'data-testid': testId, maxlength: 40,
     placeholder: `Art suchen (${species.length} Arten) – z. B. Balkon, Kräuter, Kaktus`, autocomplete: 'off', enterkeyhint: 'search',
     'aria-label': 'Pflanzenart suchen' });
-  const fill = () => {
+  const fill = (selectedId = $select.value) => {
+    const keep = selectedId || '';
     const q = $q.value.trim();
-    const keep = $select.value;
     const filtered = Boolean(q || activeCat !== 'all');
     const hits = filtered ? all.filter((s) => matchSpecies(s, q, activeCat)) : all;
     $select.replaceChildren(
@@ -421,8 +421,10 @@ function speciesSearch($select, { testId = 'species-search', emptyLabel = 'Art m
     $chips.append(btn);
     return { id: cat.id, el: btn };
   });
-  $q.addEventListener('input', fill);
-  return h('div', { class: 'species-search-wrap' }, $q, $chips);
+  $q.addEventListener('input', () => fill());
+  const $wrap = h('div', { class: 'species-search-wrap' }, $q, $chips);
+  $wrap.sync = (selectedId) => fill(selectedId);
+  return $wrap;
 }
 
 async function renderAdd(g) {
@@ -436,9 +438,10 @@ async function renderAdd(g) {
   const $photoBtn = h('label', { for: 'photo', class: 'btn photo-btn' }, '📷 Foto aufnehmen oder auswählen');
   const $status = h('p', { class: 'hint recognition-status', 'data-testid': 'recognition-status', 'aria-live': 'polite' });
   const $suggest = h('div', { class: 'suggest', 'data-testid': 'suggestions' });
-  const $select = h('select', { 'data-testid': 'species-select', onchange: () => { state.manual = true; pick($select.value || null); } },
+  const $select = h('select', { 'data-testid': 'species-select', 'aria-label': 'Pflanzenart', onchange: () => { state.manual = true; pick($select.value || null); } },
     h('option', { value: '' }, 'Art manuell wählen …'),
     [...species].sort((a, b) => a.de.localeCompare(b.de, 'de')).map((s) => h('option', { value: s.id }, `${s.de} – ${s.latin}`)));
+  const $speciesSearch = speciesSearch($select);
   const $name = h('input', { type: 'text', maxlength: 60, required: true, 'data-testid': 'name', autocomplete: 'off', placeholder: 'z. B. Ufopflanze Wohnzimmer' });
   const $room = h('input', { type: 'text', maxlength: 40, list: 'room-suggestions', 'data-testid': 'room', autocomplete: 'off', placeholder: 'z. B. Wohnzimmer, Küche (optional)' });
   const $interval = h('input', { type: 'number', min: 1, max: 90, inputmode: 'numeric', 'data-testid': 'interval' });
@@ -452,7 +455,7 @@ async function renderAdd(g) {
   function pick(id) {
     state.speciesId = id;
     const sp = speciesById.get(id);
-    $select.value = id || '';
+    $speciesSearch.sync(id || '');
     for (const b of $suggest.querySelectorAll('button')) b.classList.toggle('active', b.dataset.id === id);
     if (sp) {
       if (!$name.value || $name.dataset.auto === '1') { $name.value = sp.de; $name.dataset.auto = '1'; }
@@ -569,7 +572,7 @@ async function renderAdd(g) {
       $preview,
       $photoBtn,
       $status, $own, $suggest,
-      speciesSearch($select),
+      $speciesSearch,
       h('div', { class: 'select-wrap' }, $select),
       $care,
       h('section', { class: 'panel form-panel' },
@@ -725,7 +728,7 @@ async function renderDetail(uid, g) {
   });
   $lastFert.addEventListener('input', () => { $lastFert.max = today(); });
   // species can be corrected later (e.g. when the photo recognition was wrong)
-  const $species = h('select', { 'data-testid': 'detail-species' },
+  const $species = h('select', { id: 'detail-species-select', 'data-testid': 'detail-species', 'aria-label': 'Pflanzenart' },
     h('option', { value: '' }, 'Unbekannte Art'),
     [...species].sort((a, b) => a.de.localeCompare(b.de, 'de')).map((x) => h('option', { value: x.id }, `${x.de} – ${x.latin}`)));
   $species.value = p.speciesId || '';
@@ -933,7 +936,7 @@ async function renderDetail(uid, g) {
       h('section', { class: 'panel form-panel' },
         h('label', {}, 'Name', $name),
         h('div', { class: 'field' },
-          h('span', { class: 'field-label' }, 'Art'),
+          h('label', { class: 'field-label', for: 'detail-species-select' }, 'Art'),
           speciesSearch($species, { testId: 'detail-species-search', emptyLabel: 'Unbekannte Art' }),
           h('div', { class: 'select-wrap' }, $species)),
         h('label', {}, 'Standort / Zimmer', $room),
