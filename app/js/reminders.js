@@ -39,7 +39,18 @@ async function show(title, options) {
  * Update the badge and notify about due plants. Notifies once per day – and again the same
  * day only if additional plants became due since the last notification.
  */
-export async function checkDue(force = false) {
+let inFlight = null;
+
+export function checkDue(force = false) {
+  // single-flight within the tab, Web Lock across tabs/windows → no duplicate notifications
+  if (inFlight) return inFlight;
+  const run = () => checkDueOnce(force);
+  inFlight = (navigator.locks ? navigator.locks.request('giesskalender-checkDue', run) : run())
+    .finally(() => { inFlight = null; });
+  return inFlight;
+}
+
+async function checkDueOnce(force) {
   const plants = await store.listPlants();
   const due = duePlants(plants);
   updateBadge(due.length);
@@ -50,10 +61,11 @@ export async function checkDue(force = false) {
   const fresh = due.filter((p) => !notifiedToday.has(p.uid));
   if (!force && fresh.length === 0) return due;
 
-  await store.setKV('lastNotified', { date: todayKey(), uids: due.map((p) => p.uid) });
   const title = due.length === 1 ? `Zeit, ${due[0].name} zu gießen 💧` : `${due.length} Pflanzen brauchen Wasser 💧`;
   const body = due.length === 1 ? 'Tippe hier, um es abzuhaken.' : due.map((p) => p.name).join(', ');
   await show(title, { body, tag: 'due', renotify: true, data: { url: './' } });
+  // record only after the notification was actually shown, so a failure is retried next check
+  await store.setKV('lastNotified', { date: todayKey(), uids: due.map((p) => p.uid) });
   return due;
 }
 
@@ -76,10 +88,11 @@ export async function sendTestNotification() {
 /** Builds the .ics with one alarm series per plant and hands it to the iOS share sheet / download. */
 export async function exportCalendar() {
   const [hh, mm] = String(await store.getKV('reminderTime', '09:00')).split(':').map(Number);
-  const plants = await store.listPlants();
-  if (!plants.length) return ctx.toast('Noch keine Pflanzen angelegt');
+  const [plants, removedUids] = await Promise.all([store.listPlants(), store.getKV('removedUids', [])]);
+  // after deleting the last plant, the export still has to cancel its calendar events
+  if (!plants.length && !removedUids.length) return ctx.toast('Noch keine Pflanzen angelegt');
   const ics = buildICS(plants.map((p) => ({ plant: p, species: ctx.speciesById.get(p.speciesId) })), {
-    hour: hh || 0, minute: mm || 0, removedUids: await store.getKV('removedUids', []),
+    hour: hh || 0, minute: mm || 0, removedUids,
   });
   const file = new File([ics], 'pflanzen-giessen.ics', { type: 'text/calendar' });
   await store.setKV('calendarStale', false);

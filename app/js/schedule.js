@@ -70,10 +70,11 @@ export function status(plant, species, now = new Date()) {
 }
 
 /** Due dates from the next due date (or today, if overdue) up to `horizonDays` ahead. */
-export function upcoming(plant, species, now = new Date(), horizonDays = 365) {
+export function upcoming(plant, species, now = new Date(), horizonDays = 365, earliest = null) {
   const today = startOfDay(now);
   let d = nextDue(plant, species);
-  if (d < today) d = today;
+  const floor = earliest ? startOfDay(earliest) : today; // overdue plants are scheduled for this day
+  if (d < floor) d = floor;
   const end = calendarDay(today) + horizonDays;
   const out = [];
   while (calendarDay(d) <= end && out.length < 400) {
@@ -145,13 +146,17 @@ export function buildICS(entries, { hour = 9, minute = 0, now = new Date(), remo
   const seq = Math.floor(now.getTime() / 1000) % 2147483647;
   const uidSafe = (s) => String(s).replace(/[^A-Za-z0-9-]/g, '');
   const current = new Set(entries.map(({ plant }) => uidSafe(plant.uid)));
+  // If today's reminder time has already passed, an overdue plant's first alarm goes to tomorrow –
+  // an alarm in the past would never ring (the app itself reminds about it today).
+  const passed = now.getHours() * 60 + now.getMinutes() >= hour * 60 + minute;
+  const earliest = passed ? addDays(startOfDay(now), 1) : startOfDay(now);
   const cancelled = (uid) => {
     L.push('BEGIN:VEVENT', `UID:${uid}`, `DTSTAMP:${stamp}`, `SEQUENCE:${seq}`, 'STATUS:CANCELLED',
       `DTSTART:${icsLocal(startOfDay(now), hour, minute)}`, 'SUMMARY:Gießen (entfernt)', 'END:VEVENT');
   };
   for (const { plant, species } of entries) {
     const base = uidSafe(plant.uid);
-    const r = runs(upcoming(plant, species, now)).slice(0, MAX_RUNS);
+    const r = runs(upcoming(plant, species, now, 365, earliest)).slice(0, MAX_RUNS);
     const care = species ? `${species.de} (${species.latin}). ${species.tip}` : '';
     r.forEach((run, i) => {
       L.push('BEGIN:VEVENT',
