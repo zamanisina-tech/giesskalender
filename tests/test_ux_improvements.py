@@ -367,6 +367,7 @@ def test_replace_main_photo_and_clear_only_extra_refs(page, server):
     assert len(before_clear["embedding"]) == 512 and before_clear["embedding"] != old_embedding
     assert before_clear["refs"] == [older_ref, old_embedding]
     page.get_by_test_id("detail-clear-refs").click()
+    page.get_by_test_id("confirm-ok").click()
     expect(refs).to_have_text("Vergleichsfotos: 1")
     expect(page.get_by_test_id("detail-clear-refs")).to_be_hidden()
     after_clear = stored(page)

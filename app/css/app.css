@@ -77,6 +77,12 @@ html, body {
   overflow-x: clip;
 }
 
+/* iPhone/iPad only: 1rem follows the text size chosen in the iOS settings (17px by default). */
+@supports (font: -apple-system-body) and (-webkit-touch-callout: none) {
+  html { font: -apple-system-body; }
+}
+body { font-size: 1rem; overflow-wrap: break-word; }
+
 button, label.btn, a, input, select, textarea, summary {
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
@@ -107,7 +113,7 @@ input.visually-hidden:focus-visible + label.btn,
   padding:
     max(14px, env(safe-area-inset-top))
     max(16px, env(safe-area-inset-right))
-    calc(104px + env(safe-area-inset-bottom))
+    calc(72px + 2rem + env(safe-area-inset-bottom))
     max(16px, env(safe-area-inset-left));
 }
 
@@ -123,7 +129,7 @@ input.visually-hidden:focus-visible + label.btn,
 .top h1 {
   flex: 1;
   min-width: 0;
-  font-size: 1.75rem;
+  font-size: min(1.75rem, 11vw);
   font-weight: 700;
   letter-spacing: -0.025em;
   line-height: 1.15;
@@ -242,7 +248,9 @@ h2 {
   padding: 0;
   margin: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
+  container-type: inline-size;
 }
 
 .cards:empty {
@@ -422,6 +430,43 @@ h2 {
   background: var(--brand-soft);
 }
 
+/* Tick after watering */
+.card.watered,
+.card.watered .water {
+  transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+.card.watered {
+  background: var(--brand-soft);
+  border-color: var(--brand);
+  box-shadow: inset 4px 0 0 var(--brand), var(--shadow-sm);
+}
+
+.card.watered .water {
+  background: var(--brand);
+  border-color: var(--brand);
+  color: var(--brand-ink);
+  font-weight: 700;
+  animation: tick 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.card.watered :is(.status, .snooze) { visibility: hidden; }
+
+@keyframes tick {
+  from { transform: scale(0.8); }
+}
+
+/* Large text sizes: show names in full instead of cutting them off */
+@container (max-width: 17rem) {
+  .card { flex-wrap: wrap; }
+  .card-main { flex-basis: 100%; padding-right: 12px; }
+  .meta strong,
+  .meta small,
+  .meta .species,
+  .status { white-space: normal; overflow-wrap: anywhere; }
+  .water-wrap { margin-left: auto; padding-bottom: 12px; }
+}
+
 /* ---------- FAB ---------- */
 .fab {
   position: fixed;
@@ -434,7 +479,7 @@ h2 {
   border: 0;
   border-radius: 999px;
   padding: 14px 22px;
-  font-size: 1rem;
+  font-size: min(1rem, 28px);
   font-weight: 650;
   letter-spacing: -0.01em;
   box-shadow: var(--shadow-fab);
@@ -448,6 +493,7 @@ h2 {
 /* ---------- Forms & Controls ---------- */
 .form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
 }
 
@@ -462,6 +508,7 @@ h2 {
 
 .form-panel {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   padding: 16px;
   margin-bottom: 0;
@@ -477,7 +524,9 @@ textarea {
   -webkit-appearance: none;
   appearance: none;
   font: inherit;
-  font-size: 1rem;
+  font-size: max(16px, 1rem); /* below 16px iOS zooms into the field */
+  min-width: 0;
+  max-width: 100%;
   line-height: 1.35;
   color: var(--text);
   background: var(--surface-2);
@@ -586,6 +635,7 @@ textarea:focus {
 
 .btn-stack {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   margin-top: 12px;
 }
@@ -881,6 +931,60 @@ textarea:focus {
   margin-bottom: 0;
 }
 
+/* ---------- View changes ---------- */
+/* On the children, not on .wrap: a transform there would detach the fixed button from the screen. */
+.wrap[data-enter] > *:not(.fab) { animation: view-in 0.26s cubic-bezier(0.22, 1, 0.36, 1); }
+.wrap[data-enter="forward"] { --from: 24px; }
+.wrap[data-enter="back"] { --from: -24px; }
+
+@keyframes view-in {
+  from { opacity: 0; transform: translateX(var(--from)); }
+}
+
+/* ---------- Confirmation sheet ---------- */
+.sheet {
+  width: auto;
+  max-width: 608px;
+  max-height: calc(100dvh - 32px - env(safe-area-inset-top));
+  margin: auto auto 0;
+  padding: 0
+    max(12px, env(safe-area-inset-right))
+    calc(12px + env(safe-area-inset-bottom))
+    max(12px, env(safe-area-inset-left));
+  overflow: auto;
+  border: 0;
+  background: none;
+  color: var(--text);
+  animation: sheet-in 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.sheet-body {
+  padding: 20px 16px 16px;
+  text-align: center;
+  background: var(--surface);
+  border-radius: 20px;
+  box-shadow: var(--shadow-toast);
+}
+
+.sheet h2 { font-size: 1.15rem; overflow-wrap: anywhere; }
+.sheet p { margin: 0; color: var(--muted); font-size: 0.95rem; }
+.sheet .btn { margin: 0; }
+
+.sheet::backdrop {
+  background: rgba(0, 0, 0, 0.4);
+  animation: fade-in 0.2s ease;
+}
+
+html:has(dialog[open]) { overflow: hidden; }
+
+@keyframes sheet-in {
+  from { transform: translateY(100%); }
+}
+
+@keyframes fade-in {
+  from { opacity: 0; }
+}
+
 /* ---------- Toast (bottom action zone, never blocks header or cards) ---------- */
 .toast {
   position: fixed;
@@ -896,7 +1000,8 @@ textarea:focus {
   padding: 6px 8px 6px 16px;
   min-height: 54px;
   display: flex;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 0 10px;
   justify-content: space-between;
   align-items: center;
   box-shadow: var(--shadow-toast);
@@ -912,6 +1017,8 @@ textarea:focus {
   font-weight: 500;
   line-height: 1.35;
   padding: 6px 0;
+  flex: 1 1 8rem;
+  overflow-wrap: anywhere;
 }
 
 .link,
@@ -925,7 +1032,7 @@ textarea:focus {
   font-weight: 650;
   min-height: 44px;
   padding: 0 14px;
-  white-space: nowrap;
+  max-width: 100%;
   flex: none;
 }
 
@@ -955,7 +1062,7 @@ textarea:focus {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after {
+  *, *::before, *::after, *::backdrop {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
@@ -963,9 +1070,10 @@ textarea:focus {
 }
 
 /* reminders banner (reminders.js) */
-.banner { display: flex; gap: 10px; align-items: center; justify-content: space-between; background: var(--surface);
+.banner { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; background: var(--surface);
   border: 1px solid var(--brand); border-radius: 14px; padding: 10px 12px; margin: 0 0 12px; font-size: .95rem; }
-.btn.small { margin: 0; padding: 8px 14px; min-height: 44px; flex: none; width: auto; }
+.banner > :first-child { flex: 1 1 8.5rem; min-width: 0; overflow-wrap: anywhere; }
+.btn.small { margin: 0; padding: 8px 14px; min-height: 44px; flex: none; width: auto; max-width: 100%; overflow-wrap: anywhere; }
 
 /* species search above the species select */
 .species-search-wrap { display: grid; gap: 8px; }
@@ -1057,6 +1165,8 @@ textarea:focus {
 .btn[hidden] { display: none; }
 .banner-actions {
   display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   gap: 6px;
   flex: none;
 }

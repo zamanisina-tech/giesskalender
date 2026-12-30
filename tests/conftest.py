@@ -80,11 +80,8 @@ def page(context, server):
     pg.on("pageerror", lambda e: pg.errors.append(str(e)))
     pg.on("request", lambda r: pg.requests.append(r.url))
     def on_dialog(d):
-        if d.type == "confirm":
-            d.accept()  # the app only uses confirm() for "really delete?"
-        else:
-            pg.errors.append(f"unexpected {d.type}: {d.message}")  # e.g. alert() from XSS
-            d.dismiss()
+        pg.errors.append(f"unexpected {d.type}: {d.message}")  # the app has its own sheet, so e.g. alert() is XSS
+        d.dismiss()
     pg.on("dialog", on_dialog)
     yield pg
 
