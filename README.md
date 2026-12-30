@@ -4,8 +4,8 @@ Progressive Web App: Foto aufnehmen → Pflanze wird **auf dem Gerät** erkannt 
 → Erinnerung per **Alarm im iPhone-Kalender** und App-Mitteilung/Badge.
 
 ## Funktionen
-- **169 Zimmerpflanzen-Arten** mit Gießintervallen und Pflegehinweisen, durchsuchbar nach deutschem Namen, lateinischem Namen, Synonym oder Familie
-- Erkennung per Foto (CLIP, offline, privat), Top-3-Vorschläge zum Antippen – automatisch vorgeschlagen werden die 110 Arten, die das Modell zuverlässig unterscheidet; alle übrigen über die Suche
+- **388 Zimmerpflanzen-Arten** mit Gießintervallen und Pflegehinweisen, durchsuchbar nach deutschem Namen, lateinischem Namen, Synonym oder Familie
+- Erkennung per Foto (CLIP, offline, privat), Top-3-Vorschläge zum Antippen – automatisch vorgeschlagen werden die 179 Arten, die das Modell zuverlässig unterscheidet; alle übrigen über die Suche
 - Lernt mit: bestätigte Fotos verbessern die Erkennung derselben Pflanze
 - Intervall je Jahreszeit (Mär–Okt / Nov–Feb), frei anpassbar
 - „💧 Gegossen“-Knopf mit Rückgängig, Verlauf, überfällige Pflanzen oben
