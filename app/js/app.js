@@ -123,7 +123,8 @@ async function renderList(g) {
   ]);
 
   if (g !== renderGen) return; // a newer view was opened meanwhile
-  $main.replaceChildren(
+  // replaceChildren() would print null as text, so absent sections are dropped first
+  $main.replaceChildren(...[
     h('header', { class: 'top' },
       h('h1', {}, 'Meine Pflanzen'),
       plants.length ? h('button', { type: 'button', class: 'icon', 'aria-label': 'Urlaubsplan', title: 'Urlaubsplan (14 Tage)', 'data-testid': 'open-vacation', onclick: () => go({ name: 'vacation' }) }, '🏖️') : null,
@@ -162,7 +163,7 @@ async function renderList(g) {
           h('button', { type: 'button', class: 'water', 'data-testid': 'water', 'aria-label': `${p.name} gegossen`, onclick: () => water(p.uid) }, '💧')));
     })),
     h('button', { type: 'button', class: 'fab', 'data-testid': 'add-plant', onclick: () => go({ name: 'add' }) }, '+ Pflanze'),
-  );
+  ].filter(Boolean));
 }
 
 const watering = new Set();
