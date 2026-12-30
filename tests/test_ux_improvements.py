@@ -1063,3 +1063,19 @@ def test_replace_photo_without_model_preserves_old_vector_and_current_hero(page,
         back(page)
         detail(page)
         wait_js(page, "() => document.querySelector('.hero')?.naturalWidth === 48")
+
+
+def list_view_text_nodes(page):
+    """Bare text placed directly in <main>; the views only ever add elements there."""
+    return page.locator("main").evaluate(
+        "el => [...el.childNodes].filter(n => n.nodeType === Node.TEXT_NODE).map(n => n.data).filter(t => t.trim())")
+
+
+@pytest.mark.parametrize("rows", [(), (plant(),), (plant(room="Küche"),)], ids=["empty", "plant", "room"])
+def test_list_view_omits_absent_sections_instead_of_printing_null(page, server, rows):
+    open_app(page, server)
+    if rows:
+        seed(page, *rows)
+    assert list_view_text_nodes(page) == []
+    expect(page.locator("main")).not_to_contain_text("null")
+    assert_clean(page, server)
