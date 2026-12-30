@@ -79,6 +79,55 @@ function go(next) {
 let renderGen = 0;
 let activeDetailSync = null;
 
+// ---------- putting a view on screen ----------
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+let mounted = null; // { name, uid } of the view currently on screen
+let listScroll = 0;
+
+/** Replaces the page content. A new view slides in and never blocks input; re-rendering the same view does not. */
+function mount(...kids) {
+  const same = mounted && mounted.name === view.name && mounted.uid === view.uid;
+  if (mounted?.name === 'list' && !same) listScroll = window.scrollY;
+  const before = same && view.name === 'list' ? cardPositions() : null;
+  if (!mounted || same) delete $main.dataset.enter;
+  else $main.dataset.enter = view.name === 'list' ? 'back' : 'forward';
+  // replaceChildren() would print null as text, so absent sections are dropped first
+  $main.replaceChildren(...kids.filter(Boolean));
+  if (mounted && !same) window.scrollTo(0, view.name === 'list' ? listScroll : 0);
+  mounted = { name: view.name, uid: view.uid };
+  if (before) glideCards(before);
+}
+
+const cardPositions = () => new Map([...$main.querySelectorAll('.cards > .card')].map((c) => [c.dataset.uid, c.getBoundingClientRect().top]));
+
+/** Lets cards glide to their new place when the order changed, so it stays clear where they went. */
+function glideCards(before) {
+  if (reducedMotion.matches) return;
+  for (const c of $main.querySelectorAll('.cards > .card')) {
+    const dy = before.get(c.dataset.uid) - c.getBoundingClientRect().top;
+    if (!dy || Math.abs(dy) > window.innerHeight) continue; // unchanged, new or too far to follow
+    c.animate([{ transform: `translateY(${dy}px)` }, { transform: 'none' }], { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' });
+  }
+}
+
+/** In-app replacement for window.confirm(); resolves to true only when the action was chosen. */
+function askConfirm({ title, text, action }) {
+  return new Promise((resolve) => {
+    let ok = false;
+    const $d = h('dialog', { class: 'sheet', 'aria-labelledby': 'sheet-title', 'aria-describedby': 'sheet-text', 'data-testid': 'confirm' },
+      h('div', { class: 'sheet-body' },
+        h('h2', { id: 'sheet-title' }, title),
+        h('p', { id: 'sheet-text' }, text),
+        h('div', { class: 'btn-stack' },
+          h('button', { type: 'button', class: 'btn danger', 'data-testid': 'confirm-ok', onclick: () => { ok = true; $d.close(); } }, action),
+          h('button', { type: 'button', class: 'btn', autofocus: true, 'data-testid': 'confirm-cancel', onclick: () => $d.close() }, 'Abbrechen'))));
+    $d.addEventListener('click', (e) => { if (e.target === $d) $d.close(); }); // tap next to the sheet
+    $d.addEventListener('close', () => { $d.remove(); resolve(ok); });
+    document.body.append($d);
+    $d.showModal();
+  });
+}
+
 async function render() {
   const g = ++renderGen;
   activeDetailSync = null;
@@ -123,8 +172,7 @@ async function renderList(g) {
   ]);
 
   if (g !== renderGen) return; // a newer view was opened meanwhile
-  // replaceChildren() would print null as text, so absent sections are dropped first
-  $main.replaceChildren(...[
+  mount(
     h('header', { class: 'top' },
       h('h1', {}, 'Meine Pflanzen'),
       plants.length ? h('button', { type: 'button', class: 'icon', 'aria-label': 'Urlaubsplan', title: 'Urlaubsplan (14 Tage)', 'data-testid': 'open-vacation', onclick: () => go({ name: 'vacation' }) }, '🏖️') : null,
@@ -149,7 +197,8 @@ async function renderList(g) {
     h('ul', { class: 'cards', 'data-testid': 'plant-list' }, rows.map(({ p, s, f }) => {
       const sp = speciesById.get(p.speciesId);
       const spText = sp ? (sp.de === p.name ? sp.latin : `${sp.de} · ${sp.latin}`) : 'Unbekannte Art';
-      return h('li', { class: `card ${s.level}`, 'data-testid': 'plant-card', 'data-uid': p.uid },
+      const done = ticked.has(p.uid);
+      return h('li', { class: `card ${s.level}${done ? ' watered' : ''}`, 'data-testid': 'plant-card', 'data-uid': p.uid },
         h('button', { type: 'button', class: 'card-main', onclick: () => go({ name: 'detail', uid: p.uid }) },
           p.photo ? h('img', { src: blobUrl(p.photo), alt: '' }) : h('div', { class: 'ph', 'aria-hidden': 'true' }, '🪴'),
           h('div', { class: 'meta' },
@@ -160,15 +209,31 @@ async function renderList(g) {
               f && f.days <= 0 ? h('span', { class: 'status fert-pill', 'data-testid': 'fert-status' }, `🌱 ${f.label}`) : null))),
         h('div', { class: 'water-wrap' },
           s.days <= 0 ? h('button', { type: 'button', class: 'snooze', 'data-testid': 'snooze', 'aria-label': `${p.name} um 2 Tage verschieben`, title: 'Erde noch feucht (+2 Tage)', onclick: () => snooze(p.uid) }, '+2T') : null,
-          h('button', { type: 'button', class: 'water', 'data-testid': 'water', 'aria-label': `${p.name} gegossen`, onclick: () => water(p.uid) }, '💧')));
+          h('button', { type: 'button', class: 'water', 'data-testid': 'water', 'aria-label': `${p.name} gegossen`, onclick: () => water(p.uid) }, done ? '✓' : '💧')));
     })),
     h('button', { type: 'button', class: 'fab', 'data-testid': 'add-plant', onclick: () => go({ name: 'add' }) }, '+ Pflanze'),
-  ].filter(Boolean));
+  );
+}
+
+const WATERED_HOLD = 600; // ms the tick stays on the card before the list is sorted again
+const ticked = new Set();
+
+/** Shows the tick right where the user tapped; the list keeps still while more plants are being watered. */
+function showWatered(uid) {
+  ticked.add(uid);
+  const card = [...$main.querySelectorAll('.cards > .card')].find((c) => c.dataset.uid === uid);
+  if (card) {
+    card.classList.add('watered');
+    card.querySelector('.water').textContent = '✓';
+  }
+  setTimeout(() => {
+    if (ticked.delete(uid) && ticked.size === 0 && view.name === 'list') go(view);
+  }, WATERED_HOLD);
 }
 
 const watering = new Set();
 async function water(uid) {
-  if (watering.has(uid)) return; // ignore double taps while the first one is being saved
+  if (watering.has(uid) || ticked.has(uid)) return; // ignore double taps while the first one is being saved
   watering.add(uid);
   try { await waterOnce(uid); } finally { watering.delete(uid); }
 }
@@ -202,10 +267,11 @@ async function waterOnce(uid) {
         if ((d.snoozeUntil ?? null) === null) d.snoozeUntil = prevSnooze;
       });
       if (reverted) await store.setKV('calendarStale', true);
+      ticked.delete(uid);
       go(view);
     },
   });
-  go(view);
+  showWatered(uid);
 }
 
 function refreshPlantView(uid, plant) {
@@ -564,7 +630,7 @@ async function renderAdd(g) {
   };
 
   if (g !== renderGen) return; // a newer view was opened meanwhile
-  $main.replaceChildren(
+  mount(
     h('header', { class: 'top' },
       h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
       h('h1', {}, 'Neue Pflanze')),
@@ -683,7 +749,7 @@ async function renderFind(g) {
     }
   });
   if (g !== renderGen) return; // a newer view was opened meanwhile
-  $main.replaceChildren(
+  mount(
     h('header', { class: 'top' },
       h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
       h('h1', {}, 'Welche Pflanze ist das?')),
@@ -752,7 +818,7 @@ async function renderDetail(uid, g) {
     'data-testid': 'detail-clear-refs',
     hidden: !(p.refs && p.refs.length),
     onclick: async () => {
-      if (!confirm('Zusätzliche Vergleichsfotos dieser Pflanze entfernen? Das Titelbild bleibt erhalten.')) return;
+      if (!await askConfirm({ title: 'Vergleichsfotos entfernen?', text: 'Das Titelbild bleibt erhalten.', action: 'Entfernen' })) return;
       const cur = await store.updatePlant(uid, (d) => { d.refs = []; });
       if (!cur) return go({ name: 'list' });
       if (g !== renderGen) return;
@@ -886,7 +952,7 @@ async function renderDetail(uid, g) {
     } catch (e) { toast(e.message); }
   };
   const del = async () => {
-    if (!confirm(`„${p.name}“ wirklich löschen?`)) return;
+    if (!await askConfirm({ title: `„${p.name}“ löschen?`, text: 'Foto, Notizen und Gießverlauf werden dauerhaft entfernt.', action: 'Pflanze löschen' })) return;
     await store.deletePlant(uid);
     const removed = await store.getKV('removedUids', []);
     await store.setKV('removedUids', [...removed, uid].slice(-200));
@@ -924,7 +990,7 @@ async function renderDetail(uid, g) {
 
   if (g !== renderGen) return; // a newer view was opened meanwhile
   activeDetailSync = { uid, sync: syncDetailStatus };
-  $main.replaceChildren(
+  mount(
     h('header', { class: 'top' },
       h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
       h('h1', {}, p.name)),
@@ -1029,7 +1095,7 @@ async function renderVacation(g) {
   };
 
   if (g !== renderGen) return;
-  $main.replaceChildren(
+  mount(
     h('header', { class: 'top' },
       h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
       h('h1', {}, 'Urlaubsplan')),
@@ -1089,7 +1155,7 @@ async function renderSettings(g) {
     download(new Blob([json], { type: 'application/json' }), full ? 'pflanzen-backup-mit-fotos.json' : 'pflanzen-backup.json');
   };
   if (g !== renderGen) return; // a newer view was opened meanwhile
-  $main.replaceChildren(
+  mount(
     h('header', { class: 'top' },
       h('button', { type: 'button', class: 'icon back', 'aria-label': 'Zurück', onclick: () => go({ name: 'list' }) }, '‹'),
       h('h1', {}, 'Erinnerungen')),

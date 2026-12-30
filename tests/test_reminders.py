@@ -109,6 +109,7 @@ def test_export_after_deleting_last_plant_cancels_events(page, server):
     add_plant(page, species="pilea", last="2026-12-10")
     card(page, "Ufopflanze").locator(".card-main").click()
     page.get_by_test_id("delete").click()
+    page.get_by_test_id("confirm-ok").click()
     expect(page.get_by_test_id("plant-card")).to_have_count(0)
     page.get_by_test_id("open-settings").click()
     page.get_by_test_id("export-ics").click()

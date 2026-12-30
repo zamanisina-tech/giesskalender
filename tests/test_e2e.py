@@ -106,7 +106,8 @@ def test_custom_interval_and_edit_and_delete(page, server):
     page.get_by_test_id("detail-save").click()
     expect(card(page, "Calathea Bad").get_by_test_id("plant-status")).to_have_text("in 5 Tagen gießen")
     card(page, "Calathea Bad").locator(".card-main").click()
-    page.get_by_test_id("delete").click()  # confirm() accepted by fixture
+    page.get_by_test_id("delete").click()
+    page.get_by_test_id("confirm-ok").click()
     expect(page.get_by_test_id("plant-card")).to_have_count(0)
     assert_clean(page, server)
 
